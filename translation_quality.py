@@ -1098,6 +1098,136 @@ def gender_honorific_warning(
     }
 
 
+# ---------------------------------------------------------------------------
+# 章节标题重复检测
+# ---------------------------------------------------------------------------
+#
+# 真实故障（《フラッガーの方程式》AI 译本）：
+#   原书 p-001 是「終わりに」（开篇结语），p-008 是「エピローグ」（真正的尾声）。
+#   该译本把两者**都译成「尾声」**，于是全书出现两个「尾声」，
+#   读者完全分不清哪个是开篇、哪个是结局。
+#
+# 根因：章节标题被当作普通段落送进批量翻译，丢失了「这是开篇页」的语境，
+# 模型把「終わりに」直译成了「尾声」，与真正的「エピローグ」撞车。
+#
+# 本节只做**检测**：同一本书里出现两个同名章节标题必然不合理，
+# 属于可本地判断的结构性矛盾。
+
+# 这些文件不是正文章节，标题不参与重复判定。
+_NON_CHAPTER_FILE_MARKERS = (
+    "navigation",
+    "nav.",
+    "toc",
+    "cover",
+    "colophon",
+    "copyright",
+    "caution",
+    "translation_notice",
+)
+
+# 章节标题不太可能以句末标点结尾；带句末标点的短段落多半是对白或正文。
+# 注意必须包含闭引号：中文对白的结尾是「。”」「？”」这种组合，
+# 只看句号会漏掉——那正是把一句对白误判成标题的原因。
+_TITLE_END_PUNCT = "。！？!?…；;”』」）)】"
+
+# 一个块元素（p / div / h1-h6）。
+_HTML_BLOCK_RE = re.compile(r"<(p|div|h[1-6])[^>]*>(.*?)</\1>", re.S)
+_HTML_TAG_RE = re.compile(r"<[^>]+>", re.S)
+
+
+def extract_chapter_headings(
+    documents: Dict[str, str],
+    *,
+    max_title_length: int = 20,
+) -> List[Dict[str, str]]:
+    """从「文件名 → HTML 文本」的映射里提取章节标题候选。
+
+    判定规则（依据真实 EPUB 结构实测）：
+    取每份正文 HTML 里的**第一个非空块元素**文本；若长度不超过
+    `max_title_length` 且不以句末标点结尾，视为章节标题。
+
+    为什么不用 h1~h3：实测该书原版（角川 EPUB）用 `<div>` 承载标题，
+    根本不存在 h1。若只认 h1 会漏检；而正文里的 `<p>` 对白也常是短句，
+    只靠长度会误判。用「文件首个块」这个位置信号最贴近原书结构。
+
+    返回 ``[{"file": ..., "title": ...}, ...]``，按文件名排序。
+    """
+    headings: List[Dict[str, str]] = []
+    for filename in sorted(documents or {}):
+        lowered = filename.lower()
+        if any(marker in lowered for marker in _NON_CHAPTER_FILE_MARKERS):
+            continue
+        html = documents[filename] or ""
+        if not html.strip():
+            continue
+        for match in _HTML_BLOCK_RE.finditer(html):
+            text = _HTML_TAG_RE.sub("", match.group(2))
+            text = re.sub(r"\s+", " ", text).strip()
+            if not text:
+                continue
+            # 只看第一个非空块，随后立即退出
+            if len(text) <= max_title_length and text[-1] not in _TITLE_END_PUNCT:
+                headings.append({"file": filename, "title": text})
+            break
+    return headings
+
+
+def find_duplicate_chapter_titles(
+    documents: Dict[str, str],
+    *,
+    max_title_length: int = 20,
+) -> List[Dict[str, Any]]:
+    """找出同一本书里重复的章节标题。
+
+    返回按重复次数降序的列表，每项形如::
+
+        {"title": "尾声", "count": 2, "files": ["p-001.xhtml", "p-008.xhtml"]}
+    """
+    headings = extract_chapter_headings(documents, max_title_length=max_title_length)
+    grouped: Dict[str, List[str]] = {}
+    for item in headings:
+        grouped.setdefault(item["title"], []).append(item["file"])
+    duplicates = [
+        {"title": title, "count": len(files), "files": list(files)}
+        for title, files in grouped.items()
+        if len(files) > 1
+    ]
+    duplicates.sort(key=lambda item: (-item["count"], item["title"]))
+    return duplicates
+
+
+def chapter_title_conflict_warning(
+    documents: Dict[str, str],
+    *,
+    max_title_length: int = 20,
+) -> Optional[Dict[str, Any]]:
+    """章节标题重复的整书级告警。返回 None 表示未发现重复。
+
+    只告警、不阻塞：极少数书里确实可能有两章同名（例如「第一话／第二话」
+    分在不同卷中），但那属于合集结构；单本 EPUB 出现同名章节标题，
+    绝大多数情况是标题翻译撞车。
+    """
+    duplicates = find_duplicate_chapter_titles(
+        documents, max_title_length=max_title_length
+    )
+    if not duplicates:
+        return None
+    summary = "；".join(
+        f"「{item['title']}」×{item['count']}" for item in duplicates[:5]
+    )
+    return {
+        "kind": "duplicate_chapter_title",
+        "duplicates": duplicates,
+        "count": len(duplicates),
+        "message": (
+            f"发现 {len(duplicates)} 个重复章节标题：{summary}。"
+            "同名章节会让读者无法区分先后顺序，通常是标题翻译撞车"
+            "（例如「終わりに」与「エピローグ」都被译成「尾声」）。"
+        ),
+    }
+
+
+
 
 # 整书级长度比（中文/日文）的正常区间。
 #

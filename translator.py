@@ -1421,7 +1421,7 @@ class JaZhTranslator:
         with cls._global_rate_limit_lock:
             wait_seconds = max(0.0, cls._global_rate_limit_until - time.time())
         if wait_seconds > 0 and cancel_event.wait(wait_seconds):
-            raise RuntimeError("?????")
+            raise RuntimeError("翻译已取消")
 
     @classmethod
     def _mark_global_rate_limit(cls, seconds: float) -> None:
@@ -3661,7 +3661,7 @@ class JaZhTranslator:
             return len(self.glossary)
 
     def _select_glossary_entries(self, context_text: str, max_terms: Optional[int] = None) -> List[Dict[str, str]]:
-        """??????????????????"""
+        """按上下文挑选本次请求要注入的术语条目。"""
         if not self.enable_glossary:
             return []
         with self._cache_lock:
@@ -3691,7 +3691,7 @@ class JaZhTranslator:
 
 
     def _build_glossary_text(self, selected_entries: Optional[List[Dict[str, str]]] = None) -> str:
-        """?????????? selected_entries ?????????"""
+        """把术语表渲染成提示词里可用的文本。"""
         with self._cache_lock:
             glossary_snapshot = dict(self.glossary)
         return gs_build_glossary_text(glossary_snapshot, self.glossary_categories, selected_entries)
@@ -3911,8 +3911,41 @@ class JaZhTranslator:
         custom_guidance = self._build_custom_prompt_guidance()
         if custom_guidance:
             parts.append(custom_guidance)
+        # 章节标题译法只用于初译；校对阶段不生成标题，加了反而干扰。
+        if stage != "proofread":
+            parts.append(self._chapter_heading_translation_rule())
         parts.append(self._classical_poetry_preservation_rule())
         return "\n\n".join(parts)
+
+    @staticmethod
+    def _chapter_heading_translation_rule() -> str:
+        """章节标题的固定译法。
+
+        真实故障（《フラッガーの方程式》）：原书 p-001 是「終わりに」（开篇结语），
+        p-008 是「エピローグ」（真正的尾声）。标题被当作普通段落送进批量翻译，
+        丢失了「这是开篇页」的语境，模型把「終わりに」直译成「尾声」，
+        与真正的「エピローグ」撞车，全书出现两个「尾声」。
+
+        标题是独立文本、长度短、无上下文，是模型最容易自由发挥的地方。
+        这里给出固定译法，并明确要求同名不得重复。
+        """
+        return (
+            "【章节标题翻译规则】\n"
+            "以下日文标题有固定中文译法，必须照此翻译，不要自由发挥：\n"
+            "終わりに → 结语\n"
+            "はじめに → 前言\n"
+            "まえがき → 前言\n"
+            "プロローグ → 序章\n"
+            "エピローグ → 尾声\n"
+            "あとがき → 后记\n"
+            "解説 → 解说\n"
+            "おわりに → 结语\n"
+            "Ｔｈｅ Ｅｎｄ． → The End.（保留原文，不翻译）\n"
+            "注意：「終わりに」是开篇的结语，「エピローグ」才是结局的尾声，两者绝不可都译成「尾声」。\n"
+            "同一本书内，任何两个章节标题不得使用相同的中文名称；"
+            "若发现译名会与已有标题重复，应换用能区分的译法。\n"
+            "不属于以上列表的自造标题（如作品内的短句、引文）按正常小说标题翻译，保留其文学性。"
+        )
 
     def build_prompt_preview(self) -> str:
         """Build a local preview of active prompt fragments without calling any API."""

@@ -43,6 +43,7 @@ from backend.translation_reports import (
     format_duration as _display_duration,
     write_japanese_residue_report as _write_residue_report,
 )
+from backend.book_translation_service import collect_chapter_documents
 
 CANCELLED_RESULT = "__CANCELLED__"
 STOPPED_RESULT = "__STOPPED__"
@@ -492,6 +493,35 @@ def _unify_terms_before_save(ctx, translator) -> dict:
     return payload
 
 
+def _warn_duplicate_chapter_titles(ctx) -> None:
+    """保存前检查章节标题是否重复，只写日志不修改内容。
+
+    真实故障（《フラッガーの方程式》）：
+      原书 p-001 是「終わりに」（开篇结语），p-008 是「エピローグ」（真正的尾声）。
+      译本把两者都译成「尾声」，全书出现两个「尾声」，读者无法区分哪是开头哪是结尾。
+    根因是章节标题被当作普通段落送进批量翻译，丢失了「这是开篇页」的语境。
+    """
+    docs = getattr(ctx, "docs", None)
+    if not docs:
+        return
+    try:
+        documents = collect_chapter_documents(docs)
+        warning = tq.chapter_title_conflict_warning(documents)
+    except Exception:
+        logger.debug("章节标题重复检查失败（不影响保存）", exc_info=True)
+        return
+    if not warning:
+        return
+    logger.warning("章节标题重复告警: %s", warning["message"])
+    for item in warning["duplicates"][:5]:
+        logger.warning(
+            "  标题「%s」出现 %s 次: %s",
+            item["title"],
+            item["count"],
+            "、".join(item["files"][:6]),
+        )
+
+
 def _replace_in_docs(docs, old_text: str, new_text: str) -> int:
     """Replace a translated sentence inside the parsed documents.
 
@@ -751,6 +781,12 @@ class _TranslateWorker(QObject):
             except Exception as exc:
                 logger.warning("保存前术语统一失败（不影响保存）: %s", exc)
                 unify_report = {}
+
+            # 保存前检查章节标题是否重复。
+            # 真实故障：原书「終わりに」（开篇结语）与「エピローグ」（真正的尾声）
+            # 被同时译成「尾声」，全书出现两个「尾声」，读者无法区分。
+            # 这里只告警、不改内容，避免误伤确实存在同名章节的合集类书籍。
+            _warn_duplicate_chapter_titles(ctx)
 
             residue_scan = ctx.residue_scan
             residue_total = residue_scan.blocking_total

@@ -303,6 +303,32 @@ def build_toc_translation_map(
     return toc_translations
 
 
+def collect_chapter_documents(docs: List[Any]) -> Dict[str, str]:
+    """把 `(item, soup, tags)` 结构转成「文件名 → HTML 文本」。
+
+    供章节标题重复检测使用。文件名优先取 EPUB 内部的 `file_name`，
+    其次取 `get_name()`，都没有时用序号兜底（保证顺序稳定）。
+    """
+    documents: Dict[str, str] = {}
+    for index, (item, soup, _tags) in enumerate(docs or []):
+        name = ""
+        for attr in ("file_name", "get_name"):
+            value = getattr(item, attr, None)
+            try:
+                name = str(value() if callable(value) else value or "")
+            except Exception:
+                name = ""
+            if name:
+                break
+        if not name:
+            name = f"doc-{index:04d}.xhtml"
+        try:
+            documents[name] = str(soup) if soup is not None else ""
+        except Exception:
+            documents[name] = ""
+    return documents
+
+
 def scan_japanese_residue_in_docs(docs: List[Any]) -> JapaneseResidueScan:
     hidden_tags = {"rt", "rp", "script", "style", "noscript"}
     blocking_samples: List[str] = []
