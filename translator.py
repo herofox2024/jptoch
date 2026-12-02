@@ -754,6 +754,18 @@ class JaZhTranslator:
     # 收敛率明显提高；每轮都是一次真实 API 调用，因此必须封顶控制成本。
     RESIDUE_REPAIR_MAX_ROUNDS = 2
 
+    # ---- 失败降速 ----
+    # 一个 N 条的批量失败后被拆成 N 个单条请求，这是**请求数放大**：
+    # 12 条批次失败 → 12 次独立请求。如果此时正处在限流边缘，
+    # 这 12 个请求会各自排队撞墙，总耗时可能超过原本那一次批量请求。
+    # 因此逐条重试前加一个逐步递增的间隔，把「集中失败」摊开。
+    #
+    # FAILURE_RETRY_ENABLED 可被测试关闭，避免单元测试真的等上十几秒；
+    # 生产路径保持开启。
+    FAILURE_RETRY_ENABLED = True
+    FAILURE_RETRY_BASE_DELAY = 1.5
+    FAILURE_RETRY_MAX_DELAY = 8.0
+
     def _provider_uses_context_window(self) -> bool:
         """Hy-MT2 is prone to leaking reference context into the translation."""
         return self.ENABLE_CONTEXT_WINDOW and self.provider != "hymt2"
@@ -6145,7 +6157,11 @@ JSON 顶层字段：
             )
             self._inc_stat("batch_moderation_fallback")
             single_parts: List[Optional[str]] = []
-            for task_key, text in zip(batch, batch_texts, strict=True):
+            for retry_index, (task_key, text) in enumerate(
+                zip(batch, batch_texts, strict=True)
+            ):
+                # 审核拦截后逐条重试同样会放大请求数，插入递增间隔。
+                self._wait_failure_retry_delay(retry_index, context="moderation_fallback")
                 try:
                     retry_prev, retry_next = self._context_for_task(ctx, task_key)
                     single_parts.append(
@@ -6202,7 +6218,11 @@ JSON 顶层字段：
         self._inc_stat("batch_fallback")
         logger.info("批量 JSON 多次失败，回退逐条单条翻译: %s 条", len(batch))
         single_parts = []
-        for task_key, text in zip(batch, batch_texts, strict=True):
+        for retry_index, (task_key, text) in enumerate(
+            zip(batch, batch_texts, strict=True)
+        ):
+            # 这里是失败放大的主要入口：一条 12 条批量拆成 12 个请求。
+            self._wait_failure_retry_delay(retry_index, context="batch_json_fallback")
             try:
                 retry_prev, retry_next = self._context_for_task(ctx, task_key)
                 single_parts.append(
@@ -6241,14 +6261,48 @@ JSON 顶层字段：
             if ctx.progress_callback:
                 ctx.progress_callback(ctx.completed, ctx.total)
 
+    def _failure_retry_delay(self, index: int) -> float:
+        """批量失败后逐条重试的第 index 条应等待的秒数。
+
+        采用线性递增并封顶：第 0 条不等待（失败本身已是信号，不必惩罚第一条），
+        之后每条递增 FAILURE_RETRY_BASE_DELAY，最高 FAILURE_RETRY_MAX_DELAY。
+        目的是把「一次批量失败后紧跟 N 个单条请求」的尖峰摊平，
+        而不是真的追求很长的退避。
+        """
+        step = max(0, int(index))
+        if step <= 0:
+            return 0.0
+        if not getattr(self, "FAILURE_RETRY_ENABLED", True):
+            return 0.0
+        delay = self.FAILURE_RETRY_BASE_DELAY * step
+        return float(min(self.FAILURE_RETRY_MAX_DELAY, delay))
+
+    def _wait_failure_retry_delay(self, index: int, context: str = "") -> None:
+        """在逐条重试之间插入递增间隔；可被取消事件打断。"""
+        delay = self._failure_retry_delay(index)
+        if delay <= 0:
+            return
+        if self.cancel_event.is_set():
+            raise RuntimeError("翻译已取消")
+        logger.info(
+            "批量失败后逐条重试降速: 第 %s 条等待 %.1fs（避免请求放大撞限流）%s",
+            index + 1,
+            delay,
+            f" context={context}" if context else "",
+        )
+        if self.cancel_event.wait(delay):
+            raise RuntimeError("翻译已取消")
+
     def _retry_single_after_batch_failure(
         self, ctx: "BatchRunContext", batch: List[str]
     ) -> None:
         """整批失败后逐条重试，失败则记为未完成（绝不回写原文）。"""
-        for task_key in batch:
+        for retry_index, task_key in enumerate(batch):
             if self.cancel_event.is_set():
                 self._save_cache(force=True)
                 raise RuntimeError("翻译已取消")
+            # 每条之间递增间隔，把失败后的请求尖峰摊平（见 FAILURE_RETRY_* 常量）。
+            self._wait_failure_retry_delay(retry_index, context="batch_failure")
             text = ctx.task_texts[task_key]
             try:
                 fallback_prev, fallback_next = self._context_for_task(ctx, task_key)
@@ -6460,11 +6514,33 @@ JSON 顶层字段：
         if ctx.progress_callback and ctx.completed < ctx.total:
             ctx.progress_callback(ctx.total, ctx.total)
 
+        # 整书级长度比自检：只告警，不阻塞。
+        # 逐段比值不可靠（段落顺序对不齐，实测中位仅 0.34），
+        # 但整书统计能发现「整本严重漏译」或「模型大量补充原文没有的内容」。
+        self._warn_if_book_length_anomalous(ctx)
+
         self._log_batch_summary(ctx, "success", planned=ctx.planned_batches)
         self._last_ordered_results = ctx.ordered_results
         # 保留与结果对齐的原文，供译后一致性检查使用（本地计算，无 API 开销）。
         self._last_translated_texts = list(ctx.texts)
         return ctx.results
+
+    def _warn_if_book_length_anomalous(self, ctx: "BatchRunContext") -> None:
+        """整书译文长度偏离正常区间时写一条 warning，并把结果放进统计。"""
+        translated_texts = [value for value in ctx.ordered_results if value]
+        warning = tq.book_length_ratio_warning(ctx.texts, translated_texts)
+        if not warning:
+            self._set_stat("book_length_ratio_flag", 0)
+            return
+        self._set_stat("book_length_ratio_flag", 1)
+        logger.warning(
+            "整书长度自检告警: kind=%s, ratio=%.2f, 原文=%s 字, 译文=%s 字\n%s",
+            warning["kind"],
+            warning["ratio"],
+            warning["source_chars"],
+            warning["translated_chars"],
+            warning["message"],
+        )
 
     def _log_batch_summary(
         self, ctx: "BatchRunContext", status: str, planned: int = 0

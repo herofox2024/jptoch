@@ -111,6 +111,10 @@ class FakeEpubBook:
 
 
 class DummyTranslator(JaZhTranslator):
+    # 单元测试不需要真的等待失败降速：那会让失败回退用例多花十几秒。
+    # 降速逻辑本身由 test_translation_quality_tuning.py 单独覆盖。
+    FAILURE_RETRY_ENABLED = False
+
     def __init__(self):
         self.provider = "deepseek"
         self.model = "deepseek-v4-flash"

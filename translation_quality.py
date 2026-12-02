@@ -934,3 +934,58 @@ def is_incomplete_translation(src: str, dst: Optional[str]) -> bool:
             return False
         return True
     return False
+
+
+# 整书级长度比（中文/日文）的正常区间。
+#
+# 依据：实测 4 组「日文原作 + 对应中文译本」的真实配对，整书总字符比为
+#   1,000,086 字符口径下：0.76 / 0.70 / 0.74 / 1.18
+# 取 [0.55, 1.60] 作为正常区间，给译本风格差异留出余量。
+#
+# 为什么不按段落判定：段落顺序无法可靠对齐，实测段落级比值中位数只有 0.34，
+# 误报率极高。整书统计能抵消对齐噪声，代价是只能发现**整本**级别的漏译。
+#
+# 已知盲区：整本未翻译时比值 ≈ 1.0，落在正常区间内，此法发现不了。
+# 因此这里只用于「整书级告警」，不参与逐段阻塞判定。
+BOOK_LENGTH_RATIO_MIN = 0.55
+BOOK_LENGTH_RATIO_MAX = 1.60
+
+
+def book_length_ratio_warning(
+    source_texts: List[str],
+    translated_texts: List[str],
+    *,
+    min_chars: int = 2000,
+) -> Optional[Dict[str, Any]]:
+    """整书级漏译/膨胀告警。返回 None 表示正常或样本不足。
+
+    只做告警，不阻塞保存：比值受译者风格、标点密度、是否保留原歌等影响，
+    不足以作为硬性质量门禁。
+    """
+    src_chars = sum(len(re.sub(r"\s+", "", str(t or ""))) for t in source_texts or [])
+    dst_chars = sum(len(re.sub(r"\s+", "", str(t or ""))) for t in translated_texts or [])
+    if src_chars < max(0, int(min_chars)) or dst_chars <= 0:
+        return None
+    ratio = dst_chars / src_chars
+    if BOOK_LENGTH_RATIO_MIN <= ratio <= BOOK_LENGTH_RATIO_MAX:
+        return None
+    if ratio < BOOK_LENGTH_RATIO_MIN:
+        kind = "likely_omission"
+        message = (
+            f"译文总长度仅为原文的 {ratio:.0%}（正常约 {BOOK_LENGTH_RATIO_MIN:.0%}"
+            f"～{BOOK_LENGTH_RATIO_MAX:.0%}），疑似整本漏译或大量段落被压缩。"
+        )
+    else:
+        kind = "likely_expansion"
+        message = (
+            f"译文总长度达到原文的 {ratio:.0%}（正常约 {BOOK_LENGTH_RATIO_MIN:.0%}"
+            f"～{BOOK_LENGTH_RATIO_MAX:.0%}），疑似模型大量补充了原文没有的内容。"
+        )
+    return {
+        "kind": kind,
+        "ratio": round(ratio, 3),
+        "source_chars": src_chars,
+        "translated_chars": dst_chars,
+        "message": message,
+    }
+
