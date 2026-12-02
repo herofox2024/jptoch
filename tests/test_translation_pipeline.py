@@ -2254,7 +2254,13 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(len(details), 1)
         self.assertEqual(details[0]["draft"], "彼女は笑った。")
         self.assertEqual(details[0]["revised"], "她笑了。")
-        self.assertTrue(any("单条重译" in issue for issue in details[0]["issues"]))
+        # 校对后仍残留日文时必须触发定向重译，并在 issues 里留痕。
+        # 具体文案随收敛重译实现调整（"单条重译" -> "定向重译 N 轮"），
+        # 这里断言的是行为而非措辞。
+        self.assertTrue(
+            any("重译" in issue for issue in details[0]["issues"]),
+            details[0]["issues"],
+        )
 
     def test_proofread_strips_model_explanation_note(self):
         raw = "治疗出了bug。\n（说明：根据术语表修正了专有名词，但原文未出现该词；调整了标点。）"

@@ -82,6 +82,52 @@ except Exception:  # pragma: no cover - diagnostics are optional for the core en
 
 GLOSSARY_EXTRACTION_MODES = {"novel", "lite"}
 
+# 各字符类别的 token 密度（字符数 / 每 token 字符数）。
+# 这些是经验值：英文约 4 字符/token，日文假名约 1.2，汉字约 1.5。
+# 用于 provider 预限流的输入量估算；宁可略微高估，也不要低估导致撞真实配额。
+_TOKEN_CHARS_KANA = 1.2
+_TOKEN_CHARS_HAN = 1.5
+_TOKEN_CHARS_ASCII = 4.0
+_TOKEN_CHARS_OTHER = 1.5
+
+_KANA_RANGES = (
+    (0x3041, 0x3096),  # 平假名
+    (0x30A1, 0x30FA),  # 片假名
+    (0xFF66, 0xFF9F),  # 半角片假名
+)
+
+
+def _is_kana(ch: str) -> bool:
+    code = ord(ch)
+    return any(low <= code <= high for low, high in _KANA_RANGES)
+
+
+def _estimate_cjk_tokens(parts: List[str]) -> int:
+    """按字符类别估算 token 数，替代「字符数 / 4」的英文经验值。
+
+    日文文本用 /4 会低估约 2.5~3 倍（假名实际约 1.2 字符/token），
+    导致 tpm 预限流几乎不生效。
+    """
+    kana = han = ascii_count = other = 0
+    for part in parts:
+        for ch in part:
+            if _is_kana(ch):
+                kana += 1
+            elif "\u3400" <= ch <= "\u9fff" or ch in "々\u3005":
+                han += 1
+            elif ord(ch) < 128:
+                ascii_count += 1
+            else:
+                other += 1
+    tokens = (
+        kana / _TOKEN_CHARS_KANA
+        + han / _TOKEN_CHARS_HAN
+        + ascii_count / _TOKEN_CHARS_ASCII
+        + other / _TOKEN_CHARS_OTHER
+    )
+    return int(tokens)
+
+
 
 class BatchRunContext:
     """一次 `translate_batch` 调用的全部可变状态。
@@ -696,6 +742,18 @@ class JaZhTranslator:
     FAST_BATCH_LONG_THRESHOLD = 700
     RATE_WINDOW_SECONDS = 60.0
 
+    # ---- 输出预算 ----
+    # 这些供应商在未显式给 max_tokens 时，会用较小的默认输出上限，
+    # 导致长段落被截断成半句，进而触发「译文不完整 → 重译」的隐藏回路。
+    OUTPUT_CAP_PROVIDERS = {"deepseek"}
+    DEFAULT_MAX_OUTPUT_TOKENS = 8192
+
+    # ---- 残留收敛重译 ----
+    # 旧实现只重试一次就接受结果，第二次仍有残留时直接落到最终校验并抛错。
+    # 改成有上限的循环后，每轮把「上一轮仍残留的片段」作为定向提示传回，
+    # 收敛率明显提高；每轮都是一次真实 API 调用，因此必须封顶控制成本。
+    RESIDUE_REPAIR_MAX_ROUNDS = 2
+
     def _provider_uses_context_window(self) -> bool:
         """Hy-MT2 is prone to leaking reference context into the translation."""
         return self.ENABLE_CONTEXT_WINDOW and self.provider != "hymt2"
@@ -1146,6 +1204,16 @@ class JaZhTranslator:
                 payload["repeat_penalty"] = self.repetition_penalty
             if self.max_tokens is not None:
                 payload["max_tokens"] = self.max_tokens
+            return
+        # DeepSeek 默认输出上限偏小，长段落会被截断成半句。
+        # 截断后译文不完整 → 触发质检重译 → 又一次完整请求，表现为「卡壳」。
+        # 显式给足输出预算可消除这条隐藏的重译回路。
+        # 只对纯文本译文请求设置：JSON 类请求（批量/校对/术语抽取）的输出量
+        # 由条目数决定，交给调用方按需覆盖，避免吞掉本该重试的截断信号。
+        if self.max_tokens is not None:
+            payload["max_tokens"] = self.max_tokens
+        elif active_provider in self.OUTPUT_CAP_PROVIDERS and "response_format" not in payload:
+            payload["max_tokens"] = self.DEFAULT_MAX_OUTPUT_TOKENS
 
     def _post_batch_json_payload(
         self,
@@ -1180,6 +1248,19 @@ class JaZhTranslator:
         source_text: Optional[Any] = None,
         batch_size: int = 1,
     ) -> int:
+        """粗估一次请求的输入 token 数，用于 provider 预限流。
+
+        旧实现统一按「字符数 / 4」估算，这是英文文本的经验值。本项目的输入
+        日语汉字与假名混排，实际 token 密度约为 1.2~1.5 字符/token，
+        用 /4 会**显著低估**（低估约 2.5~3 倍），导致 tpm 预限流形同虚设，
+        请求仍然会撞到真实配额，表现为「翻译一会儿停一会儿」。
+
+        现在按字符类别分别计数：
+        - 假名（平/片假名）：≈1.2 字符/token
+        - 汉字（含日文汉字）：≈1.5 字符/token
+        - ASCII（英文/数字/标点）：≈4 字符/token
+        - 其他（中文标点等）：≈1.5 字符/token
+        """
         parts: List[str] = []
         for message in messages or []:
             if isinstance(message, dict):
@@ -1202,9 +1283,9 @@ class JaZhTranslator:
             text = str(text or "").strip()
             if text:
                 parts.append(text)
-        total_chars = sum(len(part) for part in parts)
-        estimated = max(1, int(total_chars / 4) + max(1, int(batch_size or 1)) * 12)
-        return estimated
+        # 按字符类别估算，而不是统一 /4（见下方 _estimate_cjk_tokens）。
+        estimated = _estimate_cjk_tokens(parts) + max(1, int(batch_size or 1)) * 12
+        return max(1, int(estimated))
 
     def _wait_provider_rate_budget(
         self,
@@ -3684,7 +3765,16 @@ class JaZhTranslator:
         return (
             "【简体中文输出要求】\n"
             "必须输出简体中文。不要输出繁体字、异体字或台湾/香港用字；"
-            "如模型内部生成繁体表达，必须转换为大陆简体中文后再输出。"
+            "如模型内部生成繁体表达，必须转换为大陆简体中文后再输出。\n"
+            "\n"
+            "【禁止日文残留（硬性）】\n"
+            "译文正文中不得出现任何平假名、片假名或日文叠字符「々」。\n"
+            "人名、昵称、店名、地名、专有名词一律翻译成中文；"
+            "拿不准译法时就近意译成通顺中文，绝不能把原文假名照抄进译文。\n"
+            "以下两类是唯一例外，且必须严格限定在例外范围内，不得扩大到普通对白与叙述：\n"
+            "1. 和歌、短歌、俳句的完整原句（按【和歌及古典诗歌保留规则】处理）。\n"
+            "2. 正文正在讲解双关、挂词、读音或古典语法时，作为分析对象的那个词形。\n"
+            "除上述两类外，任何保留日文的行为都算严重错误。"
         )
 
     @staticmethod
@@ -5679,6 +5769,109 @@ JSON 顶层字段：
                 return self._translate_chunk(text)
             raise
 
+    def _build_targeted_residue_guidance(
+        self, fragments: List[str], round_index: int
+    ) -> str:
+        """为收敛重译生成定向提示：点名本轮仍未清理的片段。
+
+        与 `_build_residue_repair_guidance`（按成功案例学习）不同，
+        这里针对的是**同一条文本反复残留**的情况，必须明确指出「哪几个片段
+        上一轮没清掉」，否则模型会重复同样的错误。
+        """
+        if not fragments:
+            return ""
+        listed = "、".join(f"「{fragment}」" for fragment in fragments[:8])
+        return (
+            f"【第 {round_index} 轮定向修正】\n"
+            f"上一轮译文中仍残留以下日文片段：{listed}\n"
+            "请重新完整翻译整段原文：这些片段对应的内容必须译成自然中文，"
+            "不得保留任何假名，也不得照抄原文。"
+        )
+
+    def _repair_residue_until_clean(
+        self,
+        ctx: "BatchRunContext",
+        src: str,
+        translation: str,
+        task_key: str,
+    ) -> Tuple[str, int]:
+        """对单条文本做有上限的残留收敛重译。
+
+        返回 (最终译文, 实际使用轮数)。若重译没有改善，保留原译文与轮数 0。
+
+        设计约束：
+        - 每轮都是一次真实 API 调用，因此严格由 RESIDUE_REPAIR_MAX_ROUNDS 封顶；
+        - 每轮只把「上一轮仍残留的片段」作为定向提示，避免模型原地打转；
+        - 任何一轮出现取消/异常都立即停止并返回当前最佳结果，不向下抛，
+          因为残留修复属于质量增强，不应让整本书翻译中断。
+
+        注意：这里**不只看阻塞级残留**。单个假名（如「她笑了。の」）在
+        balanced 策略下不阻塞保存，但它仍然是读者会看到的日文残留。
+        既然本轮目标就是减少残留，弱残留同样要修——否则用户仍会在成书里
+        看到零星假名。是否值得多花一次请求，由 residue_fragments 是否非空决定。
+        """
+        if not translation or not self._has_japanese_residue(translation):
+            return translation, 0
+
+        max_rounds = max(0, int(self.RESIDUE_REPAIR_MAX_ROUNDS))
+        current = translation
+        rounds_used = 0
+        prev_prev, prev_next = self._context_for_task(ctx, task_key)
+
+        for round_index in range(1, max_rounds + 1):
+            if self.cancel_event.is_set():
+                break
+            fragments = self._extract_japanese_residue_fragments(current)
+            if not fragments:
+                break
+            targeted = self._build_targeted_residue_guidance(fragments, round_index)
+            try:
+                candidate = self._translate_chunk(
+                    src,
+                    prev_text=prev_prev,
+                    next_text=prev_next,
+                    residue_guidance=targeted,
+                )
+            except TypeError:
+                # 兼容旧签名：退化为普通重译，不传定向提示。
+                try:
+                    candidate = self._translate_chunk(src, prev_text=prev_prev, next_text=prev_next)
+                except TypeError:
+                    candidate = self._translate_chunk(src)
+            except Exception as exc:
+                logger.warning(
+                    "残留收敛重译第 %s 轮失败，保留上一轮结果: %s", round_index, exc
+                )
+                break
+            if not candidate:
+                break
+            candidate = self._postprocess_translation(src, candidate)
+            rounds_used = round_index
+            # 只有确实减少了残留才采用新结果，避免「越修越差」。
+            if self._residue_severity(candidate) < self._residue_severity(current):
+                current = candidate
+            else:
+                break
+            if not self._has_japanese_residue(current):
+                break
+        return current, rounds_used
+
+    def _residue_severity(self, text: str) -> int:
+        """用一个可比较的整数表示残留严重度，越小越干净。
+
+        阻塞级残留权重远高于弱残留，但两者都参与比较：
+        这样「整句日文 → 一个假名」会被视为改善，而
+        「一个假名 → 整句日文」会被视为变差并拒绝。
+        """
+        if not text:
+            return 0
+        blocking = 1 if self._has_blocking_japanese_residue(text) else 0
+        if not blocking and not self._has_japanese_residue(text):
+            return 0
+        fragments = self._extract_japanese_residue_fragments(text)
+        fragment_chars = sum(len(fragment) for fragment in fragments)
+        return blocking * 1000 + fragment_chars
+
     def _repair_batch_quality(
         self,
         ctx: "BatchRunContext",
@@ -5839,24 +6032,21 @@ JSON 顶层字段：
                         proofread_skipped += 1
                         continue
                     revised = self._postprocess_translation(src, revised)
-                    if (
-                        any("日文" in issue or "假名" in issue for issue in issues)
-                        and self._has_blocking_japanese_residue(revised)
-                    ):
-                        try:
-                            fallback_prev, fallback_next = self._context_for_task(ctx, task_key)
-                            fallback_revised = self._call_translate_chunk_fallback(
-                                ctx,
-                                src,
-                                fallback_prev,
-                                fallback_next,
-                                self._extract_japanese_residue_fragments(revised),
-                            )
-                            if fallback_revised:
-                                revised = self._postprocess_translation(src, fallback_revised)
-                            issues.append("校对后仍残留日文，已回退单条重译")
-                        except Exception as fallback_error:
-                            logger.warning(f"校对后单条重译失败 [{i}]: {fallback_error}")
+                    if any("日文" in issue or "假名" in issue for issue in issues):
+                        # 校对后若仍有阻塞级残留，走有上限的收敛重译：
+                        # 每轮把「上一轮仍残留的片段」作为定向提示传回去，
+                        # 而不是只重试一次就接受结果（旧行为）。
+                        # 收敛轮数上限由 RESIDUE_REPAIR_MAX_ROUNDS 控制，
+                        # 每轮都是一次真实 API 调用，因此必须封顶。
+                        repaired_text, rounds_used = self._repair_residue_until_clean(
+                            ctx, src, revised, task_key
+                        )
+                        if repaired_text:
+                            revised = repaired_text
+                        if rounds_used:
+                            issues.append(f"校对后仍残留日文，已定向重译 {rounds_used} 轮")
+                        elif self._has_blocking_japanese_residue(revised):
+                            issues.append("校对后仍残留日文，重译后仍未通过校验")
                     repaired[i] = (task_key, src, revised)
                     self._remember_residue_repair(ctx, draft, revised)
                     if not self._is_context_cache_text(src):
@@ -5886,11 +6076,15 @@ JSON 顶层字段：
                         repair_next,
                         retranslate_residue_fragments.get(i),
                     )
-                    repaired[i] = (
-                        task_key,
-                        src,
-                        self._postprocess_translation(src, repaired_text),
-                    )
+                    repaired_text = self._postprocess_translation(src, repaired_text)
+                    # 重译分支同样需要收敛：单次重译后仍残留的情况并不少见
+                    # （尤其是包含大量假名昵称的段落），这里接上同一条收敛循环，
+                    # 与校对分支保持一致的收口标准。
+                    if repaired_text and self._has_japanese_residue(repaired_text):
+                        repaired_text, _rounds = self._repair_residue_until_clean(
+                            ctx, src, repaired_text, task_key
+                        )
+                    repaired[i] = (task_key, src, repaired_text)
                 fixed_count += 1
             except Exception as e:
                 logger.warning(f"质检重译失败 [{i}]: {e}")
