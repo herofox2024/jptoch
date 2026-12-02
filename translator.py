@@ -6531,16 +6531,47 @@ JSON 顶层字段：
         warning = tq.book_length_ratio_warning(ctx.texts, translated_texts)
         if not warning:
             self._set_stat("book_length_ratio_flag", 0)
+        else:
+            self._set_stat("book_length_ratio_flag", 1)
+            logger.warning(
+                "整书长度自检告警: kind=%s, ratio=%.2f, 原文=%s 字, 译文=%s 字\n%s",
+                warning["kind"],
+                warning["ratio"],
+                warning["source_chars"],
+                warning["translated_chars"],
+                warning["message"],
+            )
+        # 性别称谓一致性：与长度自检共用同一批译文，本地计算无 API 开销。
+        self._warn_if_gender_conflicts(ctx, translated_texts)
+
+    def _warn_if_gender_conflicts(
+        self, ctx: "BatchRunContext", translated_texts: List[str]
+    ) -> None:
+        """整书级性别称谓一致性告警。
+
+        真实故障：《フラッガーの方程式》某译本把男性角色「村田」全书
+        335 次译成「村田女士」，连男性主角也写成「东条女士」。
+        这类错误在译文内部表现为「同一人名同时带男性与女性称谓」，
+        属于可本地检测、无需额外 API 的结构性矛盾。
+
+        只告警不阻塞：极少数语境下同名不同人确实会并存称谓，
+        因此由 gender_honorific_warning 内部用阈值过滤偶发情况。
+        """
+        warning = tq.gender_honorific_warning(ctx.texts, translated_texts)
+        if not warning:
+            self._set_stat("gender_honorific_conflict_flag", 0)
             return
-        self._set_stat("book_length_ratio_flag", 1)
-        logger.warning(
-            "整书长度自检告警: kind=%s, ratio=%.2f, 原文=%s 字, 译文=%s 字\n%s",
-            warning["kind"],
-            warning["ratio"],
-            warning["source_chars"],
-            warning["translated_chars"],
-            warning["message"],
-        )
+        self._set_stat("gender_honorific_conflict_flag", 1)
+        self._set_stat("gender_honorific_conflict_count", int(warning["count"]))
+        logger.warning("性别称谓一致性告警: %s", warning["message"])
+        for item in warning["conflicts"][:5]:
+            logger.warning(
+                "  人名「%s」称谓并存: 男=%s 女=%s（合计 %s 次）",
+                item["name"],
+                item["male"],
+                item["female"],
+                item["total"],
+            )
 
     def _log_batch_summary(
         self, ctx: "BatchRunContext", status: str, planned: int = 0

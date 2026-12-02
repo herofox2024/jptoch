@@ -936,6 +936,169 @@ def is_incomplete_translation(src: str, dst: Optional[str]) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# 性别称谓一致性检查
+# ---------------------------------------------------------------------------
+#
+# 真实故障（《フラッガーの方程式》AI 译本）：
+#   日文原文反复写「村田という男」「この男」，明确是男性；
+#   该译本却全书 335 次译成「村田女士」，连男性主角也被写成「东条女士」。
+#   推理小说里人物性别是理解人物关系的前提，这类错误足以毁掉阅读体验。
+#
+# 设计取舍：**主信号放在译文内部**，而不是「从日文推断性别再对比译文」。
+#   原因：日文的性别信号（「男」「女」）在同一人名附近共现率很高
+#   （实测「村田」附近「男」3 次、「女」2 次），单靠共现推断误报率高。
+#   而「同一人名在同一本译文里既被称先生又被称女士」几乎是矛盾的确证，
+#   实测正常译本（A）零命中，问题译本（B）命中 3 组。
+
+# 中文里带性别指向的称谓。刻意只收强指向词，避免「老师」「同学」等中性词。
+_MALE_TITLES = ("先生", "少爷", "大叔", "老伯", "少爷", "君")
+_FEMALE_TITLES = ("女士", "小姐", "夫人", "太太", "少妇")
+
+# 人名 + 称谓。
+#
+# 这里刻意用**最多 4 字**并以非贪婪方式匹配，再交给
+# `_normalize_name_candidate` 剥掉前置虚词。原因是中文没有词边界：
+#   过东条先生 → 正则可能抓成「过东条」，需要后处理还原成「东条」。
+# 用前瞻确保人名前面的字符不属于另一个人名片段。
+_NAME_TITLE_RE = re.compile(
+    r"([\u4e00-\u9fff]{2,4}?)(先生|女士|小姐|夫人|太太|少爷|大叔|老伯)"
+)
+
+# 这些词经常作为称谓前缀出现，但其实是动词/副词的一部分，需要排除。
+_NAME_PREFIX_NOISE = frozenset(
+    {
+        "这位", "那位", "各位", "有些", "那个", "这个", "怎么", "于是",
+        "对于", "关于", "由于", "终于", "属于", "等于", "过了", "看了", "说了",
+        "听到", "看到", "觉得", "认为", "所谓", "果然", "可是", "但是", "不过",
+    }
+)
+
+# 单字虚词/动词前缀：中文没有词边界，正则容易把前面的字粘进人名。
+# 例：「过东条先生」→ 粘连「过东条」，需要还原成「东条」。
+# 只收在「X+人名+称谓」位置高频出现、且本身绝不会是人名首字的字。
+_NAME_SINGLE_CHAR_PREFIX = frozenset(
+    "过看了说着对和与跟把被让叫问向从到给这那其之并且也都还又就才很更最"
+)
+
+
+def _normalize_name_candidate(name: str) -> str:
+    """把可能粘连的前缀剥掉，尽量还原出人名。
+
+    例：「过东条」→「东条」，「对于山田」→「山田」。
+    两字姓名保持不动（中文人名最少两字）；三字及以上才尝试剥前缀，
+    因为「小须田」「御园生」这类三字姓必须完整保留。
+    """
+    if len(name) < 2:
+        return name
+    # 先剥已知多字噪声前缀（两字噪声也会命中三字姓名，所以放在长度判断之前）
+    for noise in _NAME_PREFIX_NOISE:
+        if name.startswith(noise) and len(name) - len(noise) >= 2:
+            name = name[len(noise):]
+            break
+    # 再剥单字虚词前缀，但必须保证剥离后仍 >= 2 字
+    while len(name) > 2 and name[0] in _NAME_SINGLE_CHAR_PREFIX:
+        name = name[1:]
+    # 四字以上只保留后三字（中文人名极少四字以上且还要加称谓）
+    if len(name) > 3:
+        return name[-3:]
+    return name
+
+
+def collect_honorific_usage(text: str) -> Dict[str, Dict[str, int]]:
+    """统计「人名 → {称谓: 次数}」。"""
+    usage: Dict[str, Dict[str, int]] = {}
+    for match in _NAME_TITLE_RE.finditer(text or ""):
+        raw_name, title = match.group(1), match.group(2)
+        name = _normalize_name_candidate(raw_name)
+        if not name or len(name) < 2:
+            continue
+        usage.setdefault(name, {}).setdefault(title, 0)
+        usage[name][title] += 1
+    return usage
+
+
+def find_gender_honorific_conflicts(
+    text: str,
+    *,
+    min_conflict_count: int = 1,
+) -> List[Dict[str, Any]]:
+    """找出同一人名被冠以性别矛盾称谓的情况。
+
+    返回按冲突强度降序的列表，每项形如::
+
+        {"name": "东条", "male": {"先生": 24}, "female": {"女士": 11}, "total": 35}
+
+    判据：同一人名既有男性强指向称谓、又有女性强指向称谓。
+    这类矛盾在正常译文里几乎不出现（实测正常译本零命中），
+    在性别错译的译文里会成对出现。
+    """
+    usage = collect_honorific_usage(text)
+    conflicts: List[Dict[str, Any]] = []
+    for name, titles in usage.items():
+        male = {t: c for t, c in titles.items() if t in _MALE_TITLES}
+        female = {t: c for t, c in titles.items() if t in _FEMALE_TITLES}
+        if not male or not female:
+            continue
+        total = sum(male.values()) + sum(female.values())
+        if total < max(1, int(min_conflict_count)):
+            continue
+        conflicts.append(
+            {
+                "name": name,
+                "male": male,
+                "female": female,
+                "total": total,
+            }
+        )
+    conflicts.sort(key=lambda item: -item["total"])
+    return conflicts
+
+
+def gender_honorific_warning(
+    source_texts: List[str],
+    translated_texts: List[str],
+    *,
+    min_conflict_count: int = 3,
+) -> Optional[Dict[str, Any]]:
+    """整书级性别称谓一致性告警。返回 None 表示未发现矛盾。
+
+    只做告警、不阻塞：称谓用法在极少数语境下确实可能并存
+    （例如同一段里既提到「山田先生」又提到「山田女士」指父女两人），
+    因此阈值默认取 3 次，把偶发巧合过滤掉。
+    """
+    joined = "\n".join(str(t or "") for t in translated_texts or [])
+    if not joined.strip():
+        return None
+    conflicts = find_gender_honorific_conflicts(joined, min_conflict_count=min_conflict_count)
+    if not conflicts:
+        return None
+    # 二次过滤：同一姓氏下面若两侧都很零星，多半是不同人物，不报。
+    strong = [
+        item
+        for item in conflicts
+        if sum(item["male"].values()) >= 2 or sum(item["female"].values()) >= 2
+    ]
+    if not strong:
+        return None
+    summary = "；".join(
+        f"{item['name']}（"
+        + "/".join(f"{k}×{v}" for k, v in {**item['male'], **item['female']}.items())
+        + "）"
+        for item in strong[:5]
+    )
+    return {
+        "kind": "gender_honorific_conflict",
+        "conflicts": strong,
+        "count": len(strong),
+        "message": (
+            f"发现 {len(strong)} 个人名同时使用了男性和女性称谓，疑似性别错译：{summary}。"
+            "请检查这些人物的实际性别，并统一称谓。"
+        ),
+    }
+
+
+
 # 整书级长度比（中文/日文）的正常区间。
 #
 # 依据：实测 4 组「日文原作 + 对应中文译本」的真实配对，整书总字符比为
