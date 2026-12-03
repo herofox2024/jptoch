@@ -760,7 +760,9 @@ def _apply_reading_direction_to_book(book: epub.EpubBook, chinese_mode: bool) ->
     if chinese_mode:
         page_direction = "ltr"
         writing_mode = "horizontal-lr"
-        language = "zh"
+        # 用 zh-CN 而不是 zh：后者是「中文」的宽泛标记，
+        # 部分阅读器的排版规则（标点挤压、字体回退）只认带地区的标记。
+        language = "zh-CN"
     else:
         page_direction = "rtl"
         writing_mode = "vertical-rl"
@@ -770,10 +772,15 @@ def _apply_reading_direction_to_book(book: epub.EpubBook, chinese_mode: bool) ->
         book.set_direction(page_direction)
     except Exception as exc:
         logger.debug("设置阅读方向失败: %s", exc)
-    try:
-        book.set_language(language)
-    except Exception as exc:
-        logger.debug("设置语言元数据失败: %s", exc)
+
+    # 语言元数据统一走 dc_meta 直接赋值，不再调用 book.set_language()。
+    # 原因：ebooklib 的 set_language 只替换**第一条** dc:language，
+    # 原书若同时带 ja 与 zh 两条，会残留日文标记，阅读器仍把译本当外文书。
+    # 直接整体替换成单条，既避免残留，也让下面的赋值成为唯一真源
+    # （原先两处都写，改任一处都不影响结果，属于冗余代码）。
+    dc_namespace = "http://purl.org/dc/elements/1.1/"
+    dc_meta = book.metadata.setdefault(dc_namespace, {})
+    dc_meta["language"] = [(language, None)]
 
     metadata_list = book.metadata.setdefault("http://www.idpf.org/2007/opf", {})
     metadata_list["meta"] = [

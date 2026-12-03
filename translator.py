@@ -6619,6 +6619,32 @@ JSON 顶层字段：
             )
         # 性别称谓一致性：与长度自检共用同一批译文，本地计算无 API 开销。
         self._warn_if_gender_conflicts(ctx, translated_texts)
+        # 专名简繁混用：同一专名出现两种写法会让读者以为是不同的人或物。
+        self._warn_if_name_variants(translated_texts)
+
+    def _warn_if_name_variants(self, translated_texts: List[str]) -> None:
+        """整书级专名简繁混用告警。
+
+        真实故障（《彼女が追ってくる》中译本）：
+          同一角色「山縣」在 115 处译成简体「山县」，
+          却在参与者名单等 5 处保留日文繁体「山縣」。
+        根因是术语表没覆盖名单式段落，那几处没吃到替换。
+        """
+        warning = tq.name_variant_warning(translated_texts)
+        if not warning:
+            self._set_stat("name_variant_flag", 0)
+            return
+        self._set_stat("name_variant_flag", 1)
+        self._set_stat("name_variant_count", int(warning["count"]))
+        logger.warning("专名简繁混用告警: %s", warning["message"])
+        for item in warning["findings"][:5]:
+            logger.warning(
+                "  字形「%s」出现 %s 次，但简体「%s」出现 %s 次",
+                item["traditional"],
+                item["trad_count"],
+                item["simplified"],
+                item["simp_count"],
+            )
 
     def _warn_if_gender_conflicts(
         self, ctx: "BatchRunContext", translated_texts: List[str]

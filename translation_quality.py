@@ -1282,3 +1282,103 @@ def book_length_ratio_warning(
         "message": message,
     }
 
+
+# ---------------------------------------------------------------------------
+# 专名简繁变体检测
+# ---------------------------------------------------------------------------
+#
+# 真实故障（《彼女が追ってくる》中译本）：
+#   同一角色「山縣」在 115 处译成简体「山县」，却在参与者名单等 5 处
+#   保留日文繁体「山縣」，全书出现两种写法。
+#
+# 根因：术语表只覆盖了叙述流里的高频出现，名单式段落（「社长，山縣一二三。」
+# 这种）走的是另一条路径，没吃到术语表替换。
+#
+# 这类问题的特征很好认：**同一本书里同时出现某字的繁简两种写法**。
+# 只需要覆盖「日文专名里高频出现、且中文写法不同」的字，不必做全量简繁转换。
+
+# 日文专名常见汉字 → 简体中文写法。
+# 刻意只收名字/地名里高频出现的字，避免动到正文用字（如「干」「发」这类
+# 一简对多繁的字没有收录，以免误改）。
+_NAME_TRAD_TO_SIMP = {
+    "縣": "县", "會": "会", "國": "国", "實": "实", "寫": "写", "點": "点",
+    "數": "数", "據": "据", "東": "东", "馬": "马", "鳥": "鸟", "魚": "鱼",
+    "龍": "龙", "鳳": "凤", "藝": "艺", "術": "术", "廣": "广", "館": "馆",
+    "閣": "阁", "產": "产", "業": "业", "經": "经", "濟": "济", "週": "周",
+    "間": "间", "開": "开", "關": "关", "門": "门", "題": "题", "報": "报",
+    "紙": "纸", "筆": "笔", "記": "记", "話": "话", "語": "语", "譯": "译",
+    "誤": "误", "訂": "订", "齋": "斋", "權": "权", "場": "场", "學": "学",
+    "邊": "边", "辺": "边", "沢": "泽", "澤": "泽", "広": "广", "徳": "德",
+    "恵": "惠", "絵": "绘", "桜": "樱", "鉄": "铁", "銭": "钱", "黒": "黑",
+    "浜": "滨", "島": "岛", "嶋": "岛", "岡": "冈", "斉": "齐", "斎": "斋",
+    "薬": "药", "図": "图", "団": "团", "戦": "战",
+}
+
+
+def find_traditional_name_variants(text: str) -> List[Dict[str, Any]]:
+    """找出「同一专名既有繁体写法又有简体写法」的情况。
+
+    只报告**两者同时出现**的字：如果全书只用繁体（例如译者统一保留日文原名），
+    那是风格选择，不告警；同时出现才说明是不一致。
+
+    返回 ``[{"traditional": "縣", "simplified": "县", "trad_count": 5,
+    "simp_count": 115}, ...]``，按繁体出现次数降序。
+    """
+    if not text:
+        return []
+    findings: List[Dict[str, Any]] = []
+    for trad, simp in _NAME_TRAD_TO_SIMP.items():
+        trad_count = text.count(trad)
+        if trad_count <= 0:
+            continue
+        simp_count = text.count(simp)
+        if simp_count <= 0:
+            continue
+        findings.append(
+            {
+                "traditional": trad,
+                "simplified": simp,
+                "trad_count": trad_count,
+                "simp_count": simp_count,
+            }
+        )
+    findings.sort(key=lambda item: -item["trad_count"])
+    return findings
+
+
+def name_variant_warning(
+    translated_texts: List[str],
+    *,
+    min_trad_count: int = 1,
+) -> Optional[Dict[str, Any]]:
+    """整书级专名简繁混用告警。返回 None 表示一致。
+
+    只告警、不阻塞：极少数情况下繁简并存是有意的（例如正文引用日文原文），
+    但同一专名混用绝大多数是翻译不一致。
+    """
+    joined = "\n".join(str(t or "") for t in translated_texts or [])
+    if not joined.strip():
+        return None
+    findings = [
+        item
+        for item in find_traditional_name_variants(joined)
+        if item["trad_count"] >= max(1, int(min_trad_count))
+    ]
+    if not findings:
+        return None
+    detail = "；".join(
+        f"「{item['traditional']}」{item['trad_count']} 处 / "
+        f"「{item['simplified']}」{item['simp_count']} 处"
+        for item in findings[:5]
+    )
+    return {
+        "kind": "traditional_simplified_mix",
+        "findings": findings,
+        "count": len(findings),
+        "message": (
+            f"发现 {len(findings)} 组专名简繁混用：{detail}。"
+            "同一专名在书中出现两种写法会让读者以为是不同的人或物，"
+            "通常是术语表没覆盖到的段落（如名单、表格）造成的。"
+        ),
+    }
+

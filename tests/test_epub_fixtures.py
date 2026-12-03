@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import sys
 import zipfile
@@ -150,7 +150,10 @@ def test_complex_epub_roundtrip_keeps_spine_toc_and_notice_after_cover(tmp_path:
     assert 'page-progression-direction="ltr"' in opf_text
     assert "primary-writing-mode" in opf_text
     assert "horizontal-lr" in opf_text
-    assert ">zh<" in opf_text
+    # 语言标记用带地区的 zh-CN：部分阅读器的标点挤压与字体回退只认带地区的标记。
+    # 同时必须只保留一条，不能残留原书的 ja。
+    assert ">zh-CN<" in opf_text
+    assert ">ja<" not in opf_text
 
     nav_text = _zip_text(out_path, "nav.xhtml")
     assert "page-list" not in nav_text.lower()
