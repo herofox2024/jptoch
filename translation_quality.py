@@ -1382,3 +1382,135 @@ def name_variant_warning(
         ),
     }
 
+
+# ---------------------------------------------------------------------------
+# 英文残留检测
+# ---------------------------------------------------------------------------
+#
+# 真实故障（《欢迎来到"推理之馆"》中译本）：
+#   「整张桌子连同堆成小山的 sandwiches 一起炸开了」
+#   「梦水把手伸进了西装的 pocket」
+#   普通名词没被翻译，直接以英文夹在中文句子里。
+#
+# **判据必须严格**，因为译文里本来就有大量正当英文：
+#   - 品牌/商品名：ORIENT EXPRESS、POCHI AMAZON
+#   - 书名/丛书：Magazine Z、Mystery Land、YA! ENTERTAINMENT
+#   - 角色台词：Good luck!、Good Night.
+#   - 术语解释：illusion 是什么意思
+#   - 缩写：UFO / RPG / DVD / WHO
+#   - 外语对话：非洲语 "A nka go thusa?"
+#
+# 实测发现：用「夹在中文句子中间、且不在引号/书名号内」这个判据，
+# 在 4 本真实译本上只命中 1 处（sandwiches），准确率很高。
+
+# 书名号/引号包裹的英文视为正当引用，不参与检测。
+#
+# 注意：这里的遮蔽与下面的正则存在冗余（引号本身不在正则的"中文"字符集里，
+# 通常已能阻断匹配），但保留它可防住「中文 + 空格 + 引号 + 空格 + 英文」
+# 这类边界情况，成本极低。
+_QUOTED_SPAN_RE = re.compile(
+    r"《[^》]*》|〈[^〉]*〉|“([^”]*)”|『([^』]*)』|「([^」]*)」|\([^)]*\)|（[^）]*）"
+)
+
+# 英文词后紧跟「（中文释义）」时，视为带注释的术语，不算残留。
+#   「这叫做 sandwiches（三明治）」← 有释义，属正当
+#   「西装的 pocket。」           ← 无释义，是真残留
+_GLOSSED_ENGLISH_RE = re.compile(
+    r"([A-Za-z][A-Za-z'-]{2,24})\s*(?:\([^)]*[\u4e00-\u9fff][^)]*\)|（[^）]*[\u4e00-\u9fff][^）]*）)"
+)
+
+# 中文语境里夹入的英文词（前面是中文/中文标点 + 空格）。
+#
+# 尾部的 `\s*` 加上「中文/中文标点」的前瞻，是为了覆盖两种真实形态：
+#   「堆成小山的 sandwiches 一起炸开了」← 英文词后带空格
+#   「西装的 pocket。」                 ← 英文词后直接跟句号
+# 早期版本要求英文词两侧都有空格，漏掉了后一种。
+_ENGLISH_BETWEEN_CJK_RE = re.compile(
+    r"(?:[\u4e00-\u9fff]|[\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u2026\u2014])"
+    r"[ \t\u3000]+"
+    r"([A-Za-z][A-Za-z'-]{2,24})"
+    r"(?=\s*(?:[\u4e00-\u9fff]|[\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u2026\u2014]))"
+)
+
+# 常见但正当的英文（缩写、品牌、游戏术语等），不报告。
+_ALLOWED_ENGLISH = frozenset(
+    {
+        # 缩写
+        "UFO", "RPG", "DVD", "WHO", "TV", "CD", "PC", "AI", "GPS", "LED", "OK",
+        "VS", "HF", "BMW", "POCHI", "AMAZON", "ORIENT", "EXPRESS", "BOX",
+        "KCDX", "ENTERTAINMENT", "Novels", "Mystery", "Magazine", "Night",
+        # 作品名/品牌常见词
+        "Queen", "Good", "luck", "morning", "Dream", "Have", "Nice", "And",
+        "Polo", "Xperia", "Christmas", "Perfect", "Girl", "Run", "Enjoy",
+        "your", "Flagger", "flag", "Fragger", "Jump", "BEST", "TOP", "TSUTOMU",
+        # 术语/外来语
+        "illusion", "cosplay", "anima", "nka", "go", "thusa", "give", "take",
+        "Credor", "Lancia", "Delta", "Integrale", "Pro", "Trek", "Asami",
+        "Ishimochi", "amazon",
+    }
+)
+
+
+def find_english_residue(text: str) -> List[Dict[str, Any]]:
+    """找出夹在中文句子中间、未被引号包裹、且不属于常见正当用法的英文词。
+
+    返回 ``[{"word": "sandwiches", "count": 2, "sample": "...上下文..."}, ...]``，
+    按出现次数降序。
+    """
+    if not text:
+        return []
+    # 先把引号/书名号/括号内的内容抹掉，避免误报正当引用
+    masked = _QUOTED_SPAN_RE.sub(lambda m: "　" * len(m.group(0)), text)
+
+    found: Dict[str, Dict[str, Any]] = {}
+    # 收集「已带中文释义」的英文词位置，这些不算残留
+    glossed_positions = {m.start(1) for m in _GLOSSED_ENGLISH_RE.finditer(text)}
+    for match in _ENGLISH_BETWEEN_CJK_RE.finditer(masked):
+        word = match.group(1)
+        if word in _ALLOWED_ENGLISH or word.lower() in _ALLOWED_ENGLISH:
+            continue
+        # 全大写的常见缩写（2-5 位）也放过
+        if word.isupper() and 2 <= len(word) <= 5:
+            continue
+        # 后面紧跟「（中文释义）」的属于术语注释，不是残留
+        if match.start(1) in glossed_positions:
+            continue
+        entry = found.setdefault(word, {"word": word, "count": 0, "sample": ""})
+        entry["count"] += 1
+        if not entry["sample"]:
+            start = max(0, match.start() - 40)
+            entry["sample"] = re.sub(r"\s+", " ", text[start: match.end() + 40]).strip()
+
+    return sorted(found.values(), key=lambda item: (-item["count"], item["word"]))
+
+
+def english_residue_warning(
+    translated_texts: List[str],
+    *,
+    min_total: int = 1,
+) -> Optional[Dict[str, Any]]:
+    """整书级英文残留告警。返回 None 表示未发现。
+
+    只告警、不阻塞：译文里夹英文有时是刻意的（如表现角色说外语），
+    因此只提示、不拦截保存。
+    """
+    joined = "\n".join(str(t or "") for t in translated_texts or [])
+    if not joined.strip():
+        return None
+    findings = find_english_residue(joined)
+    total = sum(item["count"] for item in findings)
+    if total < max(1, int(min_total)):
+        return None
+    detail = "；".join(f"{item['word']}×{item['count']}" for item in findings[:5])
+    return {
+        "kind": "english_residue",
+        "findings": findings,
+        "count": len(findings),
+        "total": total,
+        "message": (
+            f"发现 {len(findings)} 个英文词夹在中文句子中间（共 {total} 处）：{detail}。"
+            "普通名词/动词通常应译为中文；若是刻意的外语对白或术语说明，可忽略此提示。"
+        ),
+    }
+
+

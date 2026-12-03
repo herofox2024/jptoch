@@ -4167,6 +4167,8 @@ JSON 顶层字段：
                 "它们通常是高频人物称呼，不是语气词。\n"
                 "- 片假名外来语人名（如「ローラ」「ジョン」）必须提取。\n"
                 "- 昵称译法要与本名用字呼应（「タカボウ」来自「孝義」→ 译「孝哥」），不要音译。\n"
+                "- 片假名与汉字紧邻时视为完整专名整体提取（如「グレート天野」），"
+                "不要只提取汉字部分，否则同一人物会被译成多种称呼。\n"
                 "- 不提取普通名词、动词、形容词和普通物种名。\n"
                 "- 分类：Person / Location / Org / Item / Skill / Creature。"
             )
@@ -6621,6 +6623,30 @@ JSON 顶层字段：
         self._warn_if_gender_conflicts(ctx, translated_texts)
         # 专名简繁混用：同一专名出现两种写法会让读者以为是不同的人或物。
         self._warn_if_name_variants(translated_texts)
+        # 英文残留：普通名词/动词没翻译，直接夹在中文句子里。
+        self._warn_if_english_residue(translated_texts)
+
+    def _warn_if_english_residue(self, translated_texts: List[str]) -> None:
+        """整书级英文残留告警。
+
+        真实故障（《欢迎来到"推理之馆"》中译本）：
+          「整张桌子连同堆成小山的 sandwiches 一起炸开了」
+          「梦水把手伸进了西装的 pocket」
+        普通名词没译，直接以英文夹在中文句子里。
+
+        判据刻意收窄：只报「夹在中文中间、不在引号/书名号内」的英文词，
+        因此品牌名（ORIENT EXPRESS）、书名（Magazine Z）、
+        角色台词（Good luck!）、缩写（UFO/RPG）都不会误报。
+        """
+        warning = tq.english_residue_warning(translated_texts)
+        if not warning:
+            self._set_stat("english_residue_flag", 0)
+            return
+        self._set_stat("english_residue_flag", 1)
+        self._set_stat("english_residue_total", int(warning["total"]))
+        logger.warning("英文残留告警: %s", warning["message"])
+        for item in warning["findings"][:5]:
+            logger.warning("  %s ×%s  例：%s", item["word"], item["count"], item["sample"][:80])
 
     def _warn_if_name_variants(self, translated_texts: List[str]) -> None:
         """整书级专名简繁混用告警。
