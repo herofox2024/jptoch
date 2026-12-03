@@ -4451,12 +4451,21 @@ JSON 顶层字段：
             context_guidance = ""
             if self._provider_uses_context_window() and (prev_text or next_text):
                 context_guidance = "\n\n" + self._build_context_guidance(prev_text, next_text)
-            residue_guidance_text = f"\n\n{residue_guidance}" if residue_guidance else ""
+            # 注意：residue_guidance 必须放在**待翻译正文之前**。
+            #
+            # 真实故障（《欢迎来到"推理之馆"》）：
+            #   早期版本把它拼在 `{text}` 之后，模型把这段紧贴正文的指令
+            #   当成了正文的一部分，原样输出进了译文：
+            #     「请尽情欣赏山崎もへじ老师的漫画。
+            #       【第 1 轮定向修正】上一轮译文中仍残留以下日文片段……」
+            #   模型对「紧跟在正文后面的指令」缺乏抵抗力，
+            #   而放在正文前面时，它更容易识别为任务说明。
+            residue_guidance_text = f"{residue_guidance}\n\n" if residue_guidance else ""
             user_prompt = (
                 f"【术语表】\n{self._build_glossary_text(selected_entries)}\n\n"
+                f"{residue_guidance_text}"
                 f"{self._translation_task_instruction()}\n{text}"
                 f"{context_guidance}"
-                f"{residue_guidance_text}"
             )
             messages = [
                 {"role": "system", "content": system_prompt},
