@@ -3,6 +3,11 @@
 本文件用于 GitHub 自动发布说明。
 
 发布新版本前，在这里新增对应版本小节，例如 `## v4.1.2`。GitHub Actions 会自动读取该小节，并追加提交摘要后写入 Release 页面。
+## v4.2.4.1
+-修复跨文件引用 QML id 导致的运行时错误
+-在 OptionsPage 中直接修改 OptionsPerformancePane 内部的 presetHint id，由于 QML id 仅在文件内有效，会导致 ReferenceError，且每次修改性能参数都会触发该错误。
+-新增 presetHintText 属性承载提示文案，通过属性传递给子组件，同时新增静态检查测试防止此类问题复发
+注：已装 V4.2.4 的用户请更新。
 
 ## v4.2.3
 
