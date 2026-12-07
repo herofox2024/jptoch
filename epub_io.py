@@ -224,6 +224,169 @@ def _flatten_ruby_in_soup(soup: Any) -> int:
     return count
 
 
+def set_book_creator_metadata(
+    book: epub.EpubBook,
+    translations: Dict[str, str],
+) -> int:
+    """把 dc:creator 与 file-as 排序字段改写成中文译名。
+
+    真实故障（连续三本书都出现）：
+      《欢迎来到"推理之馆"》《她追了过来》《魔女的隐居之乡》——
+      正文里的作者名已经译对（「勇岭薰」），但
+
+        * `<dc:creator>はやみねかおる</dc:creator>`
+        * `<meta refines="#creator01" property="file-as">ハヤミネカオル</meta>`
+
+      始终是日文原文。阅读器书架显示外文作者名，按作者排序也会错乱。
+
+    根因：
+      翻译流程只处理**正文文本节点**，元数据从不经过翻译。
+      `_to_simplified` 只做简繁字形替换（講談社→讲谈社），
+      面对 `はやみねかおる` 这种纯假名无能为力。
+
+    因此这里接收外部传入的 `translations`（原文→译名），
+    而不是维护一张硬编码的作者名映射表——后者只能覆盖已知作者，
+    换个笔名就失效。
+
+    参数：
+        translations: {日文原文: 中文译名}，例如
+                      {"はやみねかおる": "勇岭薰", "講談社": "讲谈社"}
+                      未命中的值保持原样。
+
+    返回被改写的条目数。
+    """
+    if not translations or book is None:
+        return 0
+
+    def _lookup(value: str) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        # 精确匹配优先，其次做去空白后的宽松匹配（元数据里常有全角空格差异）
+        if raw in translations:
+            return translations[raw]
+        normalized = " ".join(raw.split())
+        for source, target in translations.items():
+            if " ".join(str(source).split()) == normalized:
+                return target
+        return ""
+
+    changed = 0
+    dc_namespace = "http://purl.org/dc/elements/1.1/"
+
+    # 建立「creator id → 中文译名」的映射。
+    #
+    # 为什么需要它：同一个作者在 OPF 里有多处写法，且**常常不一致**：
+    #   <dc:creator id="creator01">はやみねかおる</dc:creator>
+    #   <meta refines="#creator01" property="file-as">ハヤミネカオル</meta>
+    # 前者平假名、后者片假名。只做字面匹配的话，file-as 永远改不到。
+    # 通过 id 关联，就能把同一作者的排序名一起换成中文。
+    id_to_translation: Dict[str, str] = {}
+
+    try:
+        existing = book.metadata.get(dc_namespace, {}).get("creator")
+    except Exception as exc:
+        logger.debug("读取 dc:creator 失败: %s", exc)
+        existing = None
+
+    if existing:
+        new_entries = []
+        for entry in existing:
+            if isinstance(entry, (tuple, list)) and entry:
+                original = str(entry[0] or "").strip()
+                attrs = entry[1] if len(entry) > 1 and isinstance(entry[1], dict) else None
+            else:
+                original = str(entry or "").strip()
+                attrs = None
+            translated = _lookup(original)
+            if translated and translated != original:
+                new_entries.append((translated, attrs))
+                changed += 1
+                creator_id = str((attrs or {}).get("id") or "").strip()
+                if creator_id:
+                    id_to_translation[creator_id] = translated
+            else:
+                new_entries.append(entry)
+        if changed:
+            book.metadata.setdefault(dc_namespace, {})["creator"] = new_entries
+
+    # 出版方同理，记下 id 供 file-as 使用。
+    try:
+        publisher_entries = book.metadata.get(dc_namespace, {}).get("publisher")
+    except Exception as exc:
+        logger.debug("读取 dc:publisher 失败: %s", exc)
+        publisher_entries = None
+
+    if publisher_entries:
+        changed_pub = False
+        new_pub = []
+        for entry in publisher_entries:
+            if isinstance(entry, (tuple, list)) and entry:
+                original = str(entry[0] or "").strip()
+                attrs = entry[1] if len(entry) > 1 else None
+            else:
+                original = str(entry or "").strip()
+                attrs = None
+            translated = _lookup(original)
+            if translated and translated != original:
+                new_pub.append((translated, attrs))
+                changed += 1
+                changed_pub = True
+                pub_id = str((attrs or {}).get("id") or "").strip()
+                if pub_id:
+                    id_to_translation[pub_id] = translated
+            else:
+                new_pub.append(entry)
+        if changed_pub:
+            book.metadata.setdefault(dc_namespace, {})["publisher"] = new_pub
+
+    # file-as 是给阅读器排序用的，必须与显示名一致，
+    # 否则书架会按日文读音排序（「ハヤミネカオル」排到的位置与「勇岭薰」完全不同）。
+    #
+    # 两个实测要点：
+    #   1. ebooklib 把 add_metadata(None, "meta", ...) 存到 **None 命名空间**，
+    #      只处理 OPF 命名空间会漏掉；
+    #   2. file-as 的值可能存成 `content` 属性，也可能存成元素文本（两种真实写法都见过）。
+    #
+    # 取值顺序：先按 refines 指向的 id 查作者译名（解决「平假名 vs 片假名」
+    # 同一人两种写法的问题），找不到再退回字面匹配。
+    for namespace in (None, "http://www.idpf.org/2007/opf"):
+        try:
+            meta_entries = book.metadata.get(namespace, {}).get("meta")
+        except Exception as exc:
+            logger.debug("读取 %s 命名空间的 meta 失败: %s", namespace, exc)
+            continue
+        if not meta_entries:
+            continue
+
+        changed_here = False
+        new_meta = []
+        for entry in meta_entries:
+            if isinstance(entry, (tuple, list)) and len(entry) >= 2 and isinstance(entry[1], dict):
+                attrs = dict(entry[1])
+                if str(attrs.get("property") or "") == "file-as":
+                    refines = str(attrs.get("refines") or "").strip().lstrip("#")
+                    current = str(attrs.get("content") or entry[0] or "").strip()
+                    # 优先用 id 关联（同一作者不同写法也能命中），再退回字面匹配
+                    translated = id_to_translation.get(refines) or _lookup(current)
+                    if translated and translated != current:
+                        if "content" in attrs:
+                            attrs["content"] = translated
+                            new_meta.append((None, attrs))
+                        else:
+                            new_meta.append((translated, attrs))
+                        changed += 1
+                        changed_here = True
+                        continue
+            new_meta.append(entry)
+        if changed_here:
+            book.metadata.setdefault(namespace, {})["meta"] = new_meta
+
+    if changed:
+        logger.info("已改写 %d 处书目元数据为中文", changed)
+    return changed
+
+
 def extract_visible_text(node: Any) -> str:
     """Extract display text while skipping hidden tags.
 

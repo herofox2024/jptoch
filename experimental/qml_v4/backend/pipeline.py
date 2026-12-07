@@ -257,14 +257,63 @@ class BuildTextPlanStage(PipelineStage):
         ctx.book_service = ctx.book_service or BookTranslationService()
         ctx.text_plan = ctx.book_service.build_text_plan(ctx.docs, ctx.toc_titles)
         ctx.texts = list(ctx.text_plan.all_texts)
+
+        # 把书目元数据（作者、出版方）也纳入翻译范围。
+        #
+        # 真实故障（连续三本书）：
+        #   正文里的作者名译对了（「勇岭薰」），但 dc:creator 和
+        #   版权页上的署名始终是日文原文（はやみねかおる / ハヤミネカオル）。
+        #   根因是翻译流程只处理正文文本节点，元数据从不经过模型。
+        #
+        # 做法：把它们作为额外的待译文本追加到列表末尾，并记录下标范围。
+        # 这样走的是同一条翻译链路（含术语表约束、上下文窗口），
+        # 不需要维护「はやみねかおる → 勇岭薰」这种只能覆盖已知作者的硬编码表。
+        bibliography = ctx.extra.get("bibliography") or {}
+        metadata_texts: List[Tuple[str, str]] = []
+        for field_name in ("author", "publisher"):
+            value = str(bibliography.get(field_name) or "").strip()
+            # 只有含日文（假名/日文汉字）才需要翻译；已是中文就跳过，
+            # 避免把「讲谈社」再翻一遍变成别的词。
+            if value and _needs_translation(value):
+                metadata_texts.append((field_name, value))
+
+        if metadata_texts:
+            start = len(ctx.texts)
+            for _field, value in metadata_texts:
+                ctx.texts.append(value)
+            ctx.extra["metadata_text_range"] = (start, len(ctx.texts))
+            ctx.extra["metadata_text_fields"] = [f for f, _ in metadata_texts]
+            logger.info(
+                "[text_extract] 追加元数据待译项: %s",
+                [(f, v) for f, v in metadata_texts],
+            )
+
         ctx.extra["total_texts"] = ctx.text_plan.total_texts
         ctx.extra["total_chars"] = ctx.text_plan.total_chars
         logger.info(
-            "[text_extract] texts=%s, chars=%s",
+            "[text_extract] texts=%s, chars=%s, metadata=%s",
             ctx.text_plan.total_texts,
             ctx.text_plan.total_chars,
+            len(metadata_texts),
         )
         return ctx
+
+
+def _needs_translation(value: str) -> bool:
+    """判断一段元数据文本是否真的需要翻译。
+
+    只有含假名或日文特有汉字的才需要。已经是中文的（如「讲谈社」）
+    不应该再翻一遍——重复翻译会让模型自由发挥，反而改坏。
+    """
+    if not value:
+        return False
+    # 含假名 → 一定是日文
+    if re.search(r"[\u3040-\u309f\u30a0-\u30ff]", value):
+        return True
+    # 纯汉字的日文专名（講談社、村田四郎）无法可靠区分于中文，
+    # 但繁体字形可以识别：日文出版物多用「講談社」而非「讲谈社」。
+    traditional = set("講談淺島澤邊國學會實寫說讀書畫點數據東戶馬鳥魚龍鳳藝術廣場館閣產業經濟週間開")
+    return any(ch in traditional for ch in value)
 
 
 class CreateTranslatorStage(PipelineStage):
@@ -491,6 +540,10 @@ class FinalizeBookContentStage(PipelineStage):
         if ctx.toc_translations:
             apply_toc_translations(ctx.book, ctx.toc_translations)
 
+        # 元数据翻译结果写回 dc:creator / file-as，
+        # 并同步到 bibliography，让下面的版权页用上中文译名。
+        self._apply_metadata_translations(ctx)
+
         if bool(ctx.config.get("enable_notice_page", False)):
             from epub_io import default_notice_extra_note
 
@@ -520,6 +573,71 @@ class FinalizeBookContentStage(PipelineStage):
 
         logger.info("[book_finalize] toc_translations=%s", len(ctx.toc_translations))
         return ctx
+
+    @staticmethod
+    def _apply_metadata_translations(ctx: PipelineContext) -> None:
+        """把追加在待译列表末尾的元数据译文写回书名信息与 OPF。
+
+        `BuildTextPlanStage` 会把作者/出版方追加到 `ctx.texts` 末尾；
+        翻译完成后这些译文混在 `ordered_results` 里。这里按记录的下标范围
+        把它们取出来，写回：
+
+        * `dc:creator`（阅读器书架显示的作者名）
+        * `file-as`（排序字段，必须与显示名一致，否则排序错乱）
+        * `ctx.extra["bibliography"]`（版权页从这里取值）
+
+        任何异常都只记录、不阻断——元数据翻译失败不该让整本书翻译作废。
+        """
+        try:
+            from epub_io import set_book_creator_metadata
+
+            span = ctx.extra.get("metadata_text_range")
+            fields = ctx.extra.get("metadata_text_fields") or []
+            if not span or not fields:
+                return
+
+            start, end = span
+            ordered = list(ctx.ordered_results or [])
+            if len(ordered) < end:
+                logger.warning(
+                    "[book_finalize] 元数据译文缺失（期望到 %s，实际 %s）", end, len(ordered)
+                )
+                return
+
+            bibliography = dict(ctx.extra.get("bibliography") or {})
+            translations: Dict[str, str] = {}
+            for offset, field_name in enumerate(fields):
+                index = start + offset
+                translated = ordered[index] if index < len(ordered) else None
+                original = str(bibliography.get(field_name) or "")
+                if not original or not translated:
+                    continue
+                value = str(translated).strip()
+                # 译文必须是中文，且不能是模型拒译/解释说明
+                if not value or value == original:
+                    continue
+                if not re.search(r"[\u4e00-\u9fff]", value):
+                    logger.debug("[book_finalize] 元数据译文无中文，跳过: %r → %r", original, value)
+                    continue
+                if len(value) > max(20, len(original) * 3):
+                    # 明显是解释而非译名（模型有时会输出"XX 是作者名"这类说明）
+                    logger.debug("[book_finalize] 元数据译文过长，跳过: %r", value[:40])
+                    continue
+                translations[original] = value
+                bibliography[field_name] = value
+
+            if not translations:
+                return
+
+            ctx.extra["bibliography"] = bibliography
+            changed = set_book_creator_metadata(ctx.book, translations)
+            logger.info(
+                "[book_finalize] 元数据翻译已应用: %s（OPF 改写 %s 处）",
+                translations,
+                changed,
+            )
+        except Exception as exc:
+            logger.warning("[book_finalize] 应用元数据翻译失败: %s", exc, exc_info=True)
 
 
 class ProofreadStage(PipelineStage):
