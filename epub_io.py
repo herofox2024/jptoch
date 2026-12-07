@@ -755,6 +755,91 @@ def _fix_toc_uids(toc, counter=None):
     return fixed
 
 
+def _is_html_document_item(item) -> bool:
+    """判断 ebooklib item 是否为正文 HTML 文档。"""
+    media_type = str(getattr(item, "media_type", "") or "").lower()
+    if media_type in {"application/xhtml+xml", "text/html"}:
+        return True
+    name = str(getattr(item, "file_name", "") or getattr(item, "get_name", lambda: "")()).lower()
+    return name.endswith((".xhtml", ".html", ".htm"))
+
+
+def _rewrite_epub_writing_mode(epub_path: str, chinese_mode: bool) -> int:
+    """在已写出的 EPUB 文件上，把所有正文文档的 writing-mode 改为目标值。
+
+    为什么必须落盘后再改，而不能在 book 对象上改：
+      `item.get_content()` 对**正文页**返回的是 ebooklib 重建后的 HTML，
+      原文件 head 里的 `<style>body{writing-mode:vertical-rl}</style>` 已被丢弃；
+      此时修改并 set_content() 既看不到原样式，也不会影响写出结果。
+      （`_restore_raw_document_content` 只在「当前可见文本为空」时恢复原始字节，
+        所以只有封面类空页会保留 style，正文页不会。）
+
+    真实故障（《欢迎来到"推理之馆"》中译本）：
+      该书原版是日文竖排，每个 HTML 都硬编码 writing-mode:vertical-rl。
+      只改 OPF 的 primary-writing-mode 不足以让阅读器（实测文石 Boox）横排显示，
+      因为内联样式优先级更高。
+
+    返回被改写的文件数。
+    """
+    target = "horizontal-tb" if chinese_mode else "vertical-rl"
+    pattern = re.compile(
+        r"writing-mode\s*:\s*(?:vertical-rl|vertical-lr|horizontal-tb|horizontal-lr|sideways-rl|sideways-lr)"
+    )
+
+    try:
+        with zipfile.ZipFile(epub_path, "r") as zf:
+            infos = zf.infolist()
+            payloads = {info.filename: zf.read(info.filename) for info in infos}
+    except (OSError, zipfile.BadZipFile) as exc:
+        logger.warning("读取 EPUB 以改写排版方向失败: %s (%s)", epub_path, exc)
+        return 0
+
+    changed = 0
+    for name, raw in list(payloads.items()):
+        lowered = name.lower()
+        if not lowered.endswith((".xhtml", ".html", ".htm", ".css")):
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if "writing-mode" not in text:
+            continue
+        new_text = pattern.sub(f"writing-mode:{target}", text)
+        if new_text != text:
+            payloads[name] = new_text.encode("utf-8")
+            changed += 1
+
+    if not changed:
+        return 0
+
+    temp_path = f"{epub_path}.rewrite.tmp"
+    try:
+        with zipfile.ZipFile(temp_path, "w", zipfile.ZIP_DEFLATED) as zout:
+            for info in infos:
+                if info.filename == "mimetype":
+                    # mimetype 必须是第一个条目且不压缩
+                    zout.writestr("mimetype", payloads["mimetype"], compress_type=zipfile.ZIP_STORED)
+                else:
+                    zout.writestr(info.filename, payloads[info.filename])
+        os.replace(temp_path, epub_path)
+    except Exception:
+        logger.exception("改写 EPUB 排版方向失败: %s", epub_path)
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+        return 0
+
+    logger.info(
+        "已改写 %d 个文件的 writing-mode 为 %s（修复竖排/横排不一致）",
+        changed,
+        target,
+    )
+    return changed
+
+
 def _apply_reading_direction_to_book(book: epub.EpubBook, chinese_mode: bool) -> None:
     """Apply page direction and language metadata before write."""
     if chinese_mode:
@@ -1103,6 +1188,10 @@ def save_book(path: str, book: epub.EpubBook, chinese_mode: Optional[bool] = Non
         logger.info("正在写入 EPUB (page-list 已禁用)...")
         epub.write_epub(temp_output, book, {"epub3_pages": False})
         logger.info("EPUB 已写入临时文件: %s (%d bytes)", temp_output, os.path.getsize(temp_output))
+        # 落盘后再改内联排版方向：book 对象上的正文已被 ebooklib 重建，
+        # head 里的 <style> 早就丢了，必须直接处理写出的文件。
+        if chinese_mode is not None:
+            _rewrite_epub_writing_mode(temp_output, chinese_mode)
         os.replace(temp_output, path)
         logger.info("EPUB 已保存: %s (%d bytes)", path, os.path.getsize(path))
     except Exception:
