@@ -52,10 +52,108 @@ def test_readme_is_utf8_decodable():
     README_TXT.read_bytes().decode("utf-8")
 
 
-def test_version_matches_code():
-    """说明里的版本号必须与代码一致，否则发布时会对不上。"""
+def test_version_anchors_are_present():
+    """说明里的版本号必须放在可被 CI 自动替换的锚点上。
+
+    CI 的 `Resolve release version` 步骤会重写两处：
+      「版本：V…」和「AI日译中(EPUB)V…」
+    如果说明里把版本号写成别的形式（例如"当前版本 4.2.3"），
+    发布时就不会被更新，用户看到的是旧版本。
+
+    这里刻意**不**断言版本号等于 app_info.py 的当前值——
+    CI 会在构建时替换它，本地跑测试时两者本来就可能不同。
+    """
     text = _readme()
-    assert _app_version() in text, f"readme.txt 未包含当前版本 {_app_version()}"
+    version_pattern = r"\d+\.\d+(?:\.\d+)?"
+
+    assert re.search(rf"版本：V{version_pattern}", text), (
+        "缺少「版本：V…」锚点，CI 无法自动替换版本号"
+    )
+    assert re.search(rf"AI日译中\(EPUB\)V{version_pattern}", text), (
+        "缺少「AI日译中(EPUB)V…」锚点，CI 无法自动替换版本号"
+    )
+
+
+def test_version_anchors_are_consistent():
+    """说明内部所有可替换的版本号必须彼此一致，不能一处处旧版。"""
+    text = _readme()
+    versions = set(re.findall(r"版本：V(\d+\.\d+(?:\.\d+)?)", text))
+    versions |= set(re.findall(r"AI日译中\(EPUB\)V(\d+\.\d+(?:\.\d+)?)", text))
+    assert len(versions) == 1, f"说明里存在多个版本号：{sorted(versions)}"
+
+
+def test_historical_version_note_is_not_anchored():
+    """「V4.2.3 起会…」这类历史陈述不能被写成可替换锚点。
+
+    那是一句事实（某功能从哪个版本开始），若随版本号一起涨，
+    升级后就会变成假话。此处用「版本：」和「(EPUB)V」两种锚点限定，
+    历史陈述不匹配这两种前缀，因此保持安全。
+    """
+    text = _readme()
+    line = next((l for l in text.splitlines() if "起会同时修正" in l), "")
+    if not line:
+        return  # 该说明日后若删除此句，测试无需失败
+    assert "版本：" not in line, f"历史陈述不该用可替换锚点：{line}"
+    assert "(EPUB)V" not in line, f"历史陈述不该用可替换锚点：{line}"
+
+
+def test_app_info_version_is_parseable():
+    """app_info.py 的版本号必须可被 CI 正则识别。
+
+    CI 用 `APP_VERSION = "..."` 这个模式改写源码；
+    如果日后改成 f-string 或多行写法，替换会静默失效。
+    """
+    version = _app_version()
+    assert re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version), (
+        f"APP_VERSION 格式异常，CI 无法替换：{version!r}"
+    )
+
+
+def test_version_replacement_keeps_file_extensions():
+    """模拟 CI 的版本号替换，确认不会吃掉 .exe 扩展名。
+
+    真实 bug：正则用了 ``[\\d.]+``，会贪心匹配到后面的「.exe」里的点，
+    把「AI日译中(EPUB)V4.2.4.exe」改坏成「AI日译中(EPUB)V4.2.4exe」。
+    正确写法是 ``\\d+(\\.\\d+)+``，只在版本号的点处匹配。
+    """
+    text = _readme()
+
+    def apply_version(src: str, version: str) -> str:
+        src = re.sub(r"版本：V\d+(\.\d+)+", f"版本：V{version}", src)
+        src = re.sub(r"AI日译中\(EPUB\)V\d+(\.\d+)+", f"AI日译中(EPUB)V{version}", src)
+        return src
+
+    out = apply_version(text, "9.9.9")
+    assert "AI日译中(EPUB)V9.9.9.exe" in out, "版本替换把 .exe 扩展名吃掉了"
+    assert "_slim_portable.zip" in out, "版本替换破坏了 zip 文件名"
+    assert "版本：V9.9.9" in out, "版本锚点未更新"
+
+
+def test_version_replacement_is_idempotent():
+    """同一版本重复替换，结果应稳定。"""
+    text = _readme()
+
+    def apply_version(src: str, version: str) -> str:
+        src = re.sub(r"版本：V\d+(\.\d+)+", f"版本：V{version}", src)
+        src = re.sub(r"AI日译中\(EPUB\)V\d+(\.\d+)+", f"AI日译中(EPUB)V{version}", src)
+        return src
+
+    once = apply_version(text, "9.9.9")
+    twice = apply_version(once, "9.9.9")
+    assert once == twice
+
+
+def test_workflow_uses_safe_version_regex():
+    """workflow 里的版本替换正则必须是安全写法。
+
+    防止有人把它改回 ``[\\d.]+``，从而再次破坏文件扩展名。
+    """
+    src = WORKFLOW.read_text(encoding="utf-8")
+    # 必须使用 \d+(\.\d+)+ 形式
+    assert r"\d+(\.\d+)+" in src, "workflow 未使用安全的版本号正则"
+    # 不允许出现会吞掉扩展名的写法
+    assert r"版本：V[\d.]+" not in src, "workflow 使用了会吞掉扩展名的正则"
+    assert r"AI日译中\(EPUB\)V[\d.]+" not in src, "workflow 使用了会吞掉扩展名的正则"
 
 
 def test_covers_required_topics():
