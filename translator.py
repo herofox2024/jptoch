@@ -24,6 +24,7 @@ from glossary_store import build_glossary_text as gs_build_glossary_text
 from glossary_store import rebuild_glossary_index as gs_rebuild_glossary_index
 from glossary_store import has_valid_glossary_match as gs_has_valid_glossary_match
 from glossary_store import normalize_policy as gs_normalize_policy
+from glossary_store import DEFAULT_GLOSSARY_CATEGORIES as gs_default_categories
 from provider_registry import (
     API_KEY_REQUIRED_PROVIDERS,
     GLM_FREE_MODEL_MARKERS,
@@ -341,6 +342,9 @@ glossary_extraction_prompt: |
   *   **Item**: 命名物品、乐器型号、作品名
   *   **Skill**: 特殊招式/技能名
   *   **Creature**: 虚构生物/命名宠物/动物角色
+  *   **Trick**: 诡计与线索类术语——密室手法、叙述性诡计、不在场证明、
+      死前留言、暗号/密码、童谣杀人、伏线命名等。推理小说的核心概念放这里，
+      不要归到 Item（否则会和普通道具混在一起，也不便于施加防剧透约束）。
 
   # 人物性别标注（仅 Person 类）
   *   每条 Person 条目**必须**在 info 字段写明该人物的性别，格式以「男性」或「女性」开头，
@@ -369,7 +373,7 @@ system_prompt_output_format: |
   JSON 顶层字段：
   1) "translations": 数组，长度必须与输入一致，索引顺序一致，元素格式 {"idx": 整数, "zh": "译文"}。
   2) "new_terms": 数组，元素格式 {"src": "原词", "dst": "译词", "category": "分类"}，没有则返回空数组。
-     - category 可选值：Person, Location, Org, Item, Skill, Creature
+     - category 可选值：Person, Location, Org, Item, Skill, Creature, Trick
      - 若无法确定分类，可省略 category 字段
 
 system_prompt_no_extract: |
@@ -487,8 +491,13 @@ def resolve_template_vars(template: str, **kwargs) -> str:
     return result
 
 
-# 默认术语分类
-DEFAULT_GLOSSARY_CATEGORIES = ["Person", "Location", "Org", "Item", "Skill", "Creature"]
+# 默认术语分类。
+#
+# 从 glossary_store 导入而不是就地再写一份：此前这里是独立的硬编码列表，
+# 与 glossary_store.DEFAULT_GLOSSARY_CATEGORIES 各写一套，
+# 新增分类时必须两处同时改，否则会出现「存储认得多一类、提示词只认六类」
+# 的不一致。单一来源后只需改 glossary_store。
+DEFAULT_GLOSSARY_CATEGORIES = gs_default_categories
 
 
 # 批量翻译的中文表达质量约束。
@@ -4150,7 +4159,7 @@ class JaZhTranslator:
 JSON 顶层字段：
 1) "translations": 数组，长度必须与输入一致，索引顺序一致，元素格式 {"idx": 整数, "zh": "译文"}。
 2) "new_terms": 数组，元素格式 {"src": "原词", "dst": "译词", "category": "分类"}，没有则返回空数组。
-   - category 可选值：Person, Location, Org, Item, Skill, Creature
+   - category 可选值：Person, Location, Org, Item, Skill, Creature, Trick
    - 若无法确定分类，可省略 category 字段"""
 
         # 中文表达质量约束：独立于模板解析，保证自定义模板也不会丢失。

@@ -9,7 +9,7 @@ system_prompt_output_format: |
   JSON 顶层字段：
   1) "translations": 数组，长度必须与输入一致，索引顺序一致，元素格式 {"idx": 整数, "zh": "译文"}。
   2) "new_terms": 数组，元素格式 {"src": "原词", "dst": "译词", "category": "分类"}，没有则返回空数组。
-     - category 可选值：Person, Location, Org, Item, Skill, Creature
+     - category 可选值：Person, Location, Org, Item, Skill, Creature, Trick
      - 若无法确定分类，可省略 category 字段
 
 system_prompt_no_extract: |

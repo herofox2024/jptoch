@@ -18,9 +18,12 @@ from PySide6.QtCore import (
 logger = logging.getLogger(__name__)
 
 from backend.toast_bridge import ToastBridge
-from glossary_store import glossary_from_csv_text, glossary_to_csv_text, normalize_aliases
-
-GLOSSARY_CATEGORIES = ["Person", "Location", "Org", "Item", "Skill", "Creature"]
+from glossary_store import (
+    DEFAULT_GLOSSARY_CATEGORIES as GLOSSARY_CATEGORIES,
+    glossary_from_csv_text,
+    glossary_to_csv_text,
+    normalize_aliases,
+)
 
 
 def _translator_cls():

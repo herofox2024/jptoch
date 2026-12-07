@@ -5,7 +5,20 @@ import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
-DEFAULT_GLOSSARY_CATEGORIES = ["Person", "Location", "Org", "Item", "Skill", "Creature"]
+DEFAULT_GLOSSARY_CATEGORIES = [
+    "Person",
+    "Location",
+    "Org",
+    "Item",
+    "Skill",
+    "Creature",
+    # 诡计类：密室、叙述性诡计、不在场证明、死前留言、暗号等。
+    #
+    # 为什么单独一类而不并入 Item：推理小说的核心术语需要与普通道具
+    # 分开管理。混在 Item 里既不好检索，也不方便针对"不得提前解释"
+    # 这类约束施加专门规则（见 _spoiler_protection_rule）。
+    "Trick",
+]
 GLOSSARY_ALIAS_KEYS = ("aliases", "alias", "zh_aliases", "chinese_aliases", "中文别名", "别名", "variants")
 GLOSSARY_CSV_COLUMNS = ["category", "src", "dst", "info", "source", "policy", "aliases"]
 
@@ -334,6 +347,10 @@ def clean_new_terms(raw_terms: List[dict]) -> List[Dict[str, Any]]:
         "item": "Item", "物品": "Item", "装备": "Item", "道具": "Item",
         "skill": "Skill", "技能": "Skill", "招式": "Skill", "魔法": "Skill",
         "creature": "Creature", "生物": "Creature", "怪物": "Creature", "宠物": "Creature",
+        # 诡计类：模型可能用多种中文写法，统一收敛到 Trick
+        "trick": "Trick", "诡计": "Trick", "手法": "Trick", "圈套": "Trick",
+        "暗号": "Trick", "密码": "Trick", "伏线": "Trick", "伏笔": "Trick",
+        "线索": "Trick", "谜题": "Trick", "密室": "Trick",
     }
     cleaned: List[Dict[str, Any]] = []
     by_source: Dict[str, Dict[str, Any]] = {}
