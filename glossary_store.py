@@ -1,8 +1,11 @@
 import csv
 import io
 import json
+import logging
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_GLOSSARY_CATEGORIES = [
@@ -467,6 +470,9 @@ def _iter_glossary_candidates(
             entries = glossary_snapshot.get(category, [])
             if not isinstance(entries, list):
                 continue
+            # 每个类别内先算出无歧义的别名映射
+            dict_entries = [e for e in entries if isinstance(e, dict)]
+            safe_map = resolve_safe_aliases(dict_entries)
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
@@ -475,8 +481,12 @@ def _iter_glossary_candidates(
                 source = str(entry.get("source", "")).strip()
                 policy = normalize_policy(entry.get("policy", entry.get("enforcement", "")))
                 info = str(entry.get("info", "")).strip()
-                if original and translation:
-                    yield original, translation, source, policy, info
+                if not original or not translation:
+                    continue
+                yield original, translation, source, policy, info
+                # 别名同样参与匹配，但只放行无歧义的（理由见 resolve_safe_aliases）。
+                for alias in safe_map.get(original, []):
+                    yield alias, translation, source, policy, info
         return
 
     for k, v in glossary_snapshot.items():
@@ -552,6 +562,83 @@ def _select_matched_candidates(
     return selected
 
 
+def resolve_safe_aliases(
+    entries: List[Dict[str, Any]],
+) -> Dict[str, List[str]]:
+    """过滤出「不会串人物」的别名，返回 {主条目的 original: 安全别名列表}。
+
+    背景（真实风险）：
+
+      一家人往往同姓（岩崎羽衣 / 岩崎一太郎 / 岩崎亜衣 / 岩崎真衣 / 岩崎美衣）。
+      如果给每条都挂上姓氏别名「岩崎」，那么正文出现「岩崎さん」时，
+      只会命中最先登记的那一条，把它当成该人物的性别注入提示词——
+
+      实测：`岩崎さんが来た` 会匹配到「岩崎亜衣（女性，长女）」，
+      但这句话完全可能指父亲「岩崎一太郎（男性）」，
+      性别约束因此从「不生效」变成「用错」，反而更糟。
+
+    判据：
+
+      * 别名被 **≥2 个主条目**声明 → 有歧义（典型就是同姓），丢弃；
+      * 别名只被 1 个主条目声明 → 保留。
+
+    与早期版本的差别：**不再要求别名是某个主条目的子串**。
+
+      最初加过「别名必须是某条目原文的一部分」这个限制，用来识别错写的别名。
+      但它会把绰号一并干掉——「教授」和「夢水清志郎」在字面上毫无关系，
+      而书中人物确实都管梦水叫「教授」。绰号恰恰是最需要靠别名兜住的称呼，
+      因为它在正文里出现频率极高、又完全匹配不到本名。
+
+      歧义风险已经由「≥2 个条目声明即丢弃」这条覆盖：
+      同一个词若被多人声明（如共用的姓氏），仍然会被拦下。
+    """
+    if not entries:
+        return {}
+
+    # 统计每个别名被多少个主条目声明
+    declared_by: Dict[str, List[str]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        original = str(entry.get("original", entry.get("src", ""))).strip()
+        if not original:
+            continue
+        for alias in _entry_aliases(entry):
+            alias = str(alias or "").strip()
+            if not alias or alias == original:
+                continue
+            declared_by.setdefault(alias, []).append(original)
+
+    result: Dict[str, List[str]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        original = str(entry.get("original", entry.get("src", ""))).strip()
+        if not original:
+            continue
+
+        safe: List[str] = []
+        for alias in _entry_aliases(entry):
+            alias = str(alias or "").strip()
+            if not alias or alias == original:
+                continue
+            owners = declared_by.get(alias) or []
+            if len(owners) != 1:
+                logger.debug(
+                    "丢弃有歧义的别名: %r（被 %d 个条目声明: %s）",
+                    alias,
+                    len(owners),
+                    owners[:4],
+                )
+                continue
+            if alias not in safe:
+                safe.append(alias)
+        if safe:
+            result[original] = safe
+
+    return result
+
+
 def rebuild_glossary_index(glossary: Dict[str, Any], categories: Optional[List[str]] = None) -> Dict[str, List[Tuple[str, str, str, str, str]]]:
     categories = categories or DEFAULT_GLOSSARY_CATEGORIES
     index: Dict[str, List[Tuple[str, str, str, str, str]]] = {}
@@ -569,21 +656,47 @@ def rebuild_glossary_index(glossary: Dict[str, Any], categories: Optional[List[s
         seen_original.add(original)
         index.setdefault(original[0], []).append((original, translation, source, policy, info))
 
+    def _add_with_aliases(entry: Dict[str, Any], safe_aliases: List[str]) -> None:
+        """登记主条目及其**已确认为安全**的别名。
+
+        为什么别名也要进索引：
+
+        术语表存的是完整姓名（伊藤真里），而正文里绝大多数是姓氏称呼
+        （伊藤さん）、名字称呼（亜衣ちゃん）或绰号（教授）。
+        只索引主条目时，这些写法**永远匹配不到**，于是该人物的 `info`
+        （含性别）传不进提示词，模型只能现场猜「さん」该译先生还是女士。
+
+        实测《魔女的隐居之乡》：「伊藤」（原文明确「とてもタフな女性」）
+        在正文出现 217 次，几乎全是「伊藤さん」，术语表里却是「伊藤真里」，
+        匹配率 0%，最终译出 118 次「伊藤先生」。
+
+        别名必须经过 `resolve_safe_aliases` 过滤：
+        同姓多人的姓氏别名（岩崎、山本）被丢弃，否则「岩崎さん」
+        会随机命中某一家人，把错误的性别注入提示词——
+        那比不匹配更糟。
+        """
+        original = str(entry.get("original", entry.get("src", ""))).strip()
+        translation = str(entry.get("translation", entry.get("dst", ""))).strip()
+        source = str(entry.get("source", ""))
+        policy = entry.get("policy", entry.get("enforcement", ""))
+        info = str(entry.get("info", ""))
+
+        # 主条目先登记，保证它自己优先于别名
+        _add(original, translation, source, policy, info)
+
+        for alias in safe_aliases:
+            _add(alias, translation, source, policy, info)
+
     if is_categorized:
         for category in categories:
             entries = glossary.get(category, [])
             if not isinstance(entries, list):
                 continue
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                _add(
-                    entry.get("original", entry.get("src", "")),
-                    entry.get("translation", entry.get("dst", "")),
-                    entry.get("source", ""),
-                    entry.get("policy", entry.get("enforcement", "")),
-                    entry.get("info", ""),
-                )
+            all_entries = [e for e in entries if isinstance(e, dict)]
+            safe_map = resolve_safe_aliases(all_entries)
+            for entry in all_entries:
+                original = str(entry.get("original", entry.get("src", ""))).strip()
+                _add_with_aliases(entry, safe_map.get(original, []))
     else:
         for k, v in glossary.items():
             if isinstance(v, dict):
