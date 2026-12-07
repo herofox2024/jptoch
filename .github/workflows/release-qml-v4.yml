@@ -131,6 +131,14 @@ jobs:
           if (-not $portableDir) {
             throw "Portable onedir output was not found under dist: $portableDirName"
           }
+          # 便携版没有安装程序界面，说明文件必须一起打进 ZIP，
+          # 否则用户解压后只能看到一个 exe，不知道 API Key 从哪来。
+          Copy-Item "readme.txt" -Destination $portableDir.FullName -Force
+          Copy-Item "README.md" -Destination $portableDir.FullName -Force
+          $files = Get-ChildItem $portableDir.FullName
+          if (-not ($files | Where-Object { $_.Name -eq "readme.txt" })) {
+            throw "readme.txt was not copied into the portable directory."
+          }
           Compress-Archive -Path (Join-Path $portableDir.FullName "*") -DestinationPath "dist\AI日译中(EPUB)V${env:APP_BUILD_VERSION}_slim_portable.zip" -Force
 
       - name: Verify build outputs
@@ -147,6 +155,26 @@ jobs:
           }
           Write-Host "Installer: $($installer.FullName)"
           Write-Host "Portable:  $($portable.FullName)"
+
+      - name: Verify user guide is packaged
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          # 说明书必须真的进了便携版 ZIP：用户解压后要能直接看到。
+          $portable = Get-ChildItem dist -Filter "*.zip" | Select-Object -First 1
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($portable.FullName)
+          try {
+            $entry = $zip.Entries | Where-Object { $_.Name -eq "readme.txt" } | Select-Object -First 1
+            if (-not $entry) {
+              $names = ($zip.Entries | Select-Object -First 20 -ExpandProperty FullName) -join ", "
+              throw "readme.txt is missing from the portable zip. Entries: $names"
+            }
+            Write-Host "readme.txt found in portable zip ($([math]::Round($entry.Length/1KB,1)) KB)"
+          }
+          finally {
+            $zip.Dispose()
+          }
 
       - name: Generate release notes
         shell: pwsh
