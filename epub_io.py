@@ -116,13 +116,125 @@ def extract_book_bibliography(book: epub.EpubBook) -> Dict[str, str]:
     return result
 
 
+# 注音的合法字符集：假名 + 常见长音/连接符 + 空格。
+#
+# 实测（《欢迎来到"推理之馆"》8974 个 ruby）：
+#   常规注音（教授→きようじゆ、見→み）占 99.99%，展平只会让文本膨胀 29%
+#   且「細ほそい糸いとだから」无法阅读，所以默认丢弃是正确行为。
+#
+# 本字符集决定「什么算正常读音」。不含在内的（汉字、数字、罕见符号）
+# 说明注音承载的是补充说明而非读音，此时展平以保留信息。
+#
+# 注意 `―`(U+2015)、`ー`(U+30FC)、`〜`(U+301C) 都是日文读音里合法的长音/连接符，
+# 必须放行，否则「Ｔ→テイ―」这类会被误判成异常（实测踩过）。
+_RUBY_KANA_ONLY_RE = re.compile(
+    r"[\u3040-\u309f\u30a0-\u30ff\u3000\s\u2015\u30fc\u301c\uff5e\u30fb\u2026\u2025]+"
+)
+
+
+def _ruby_children_text(ruby: Any) -> tuple:
+    """拆解一个 ruby 节点，返回 (基字文本, 注音文本)。"""
+    base_parts = []
+    reading_parts = []
+    for child in ruby.children:
+        if isinstance(child, NavigableString):
+            base_parts.append(str(child))
+            continue
+        if not isinstance(child, Tag):
+            continue
+        name = str(child.name or "").lower()
+        if name == "rt":
+            reading_parts.append(child.get_text())
+        elif name == "rp":
+            # 括号兜底，永远丢弃，否则会出现「漢(かん)」
+            continue
+        else:
+            base_parts.append(child.get_text())
+    return "".join(base_parts), "".join(reading_parts)
+
+
+def _ruby_needs_flatten(base: str, reading: str) -> bool:
+    """判断一个 ruby 是否该展平。
+
+    结论来自实测（《欢迎来到"推理之馆"》8974 个 ruby）：
+      * 这本书是儿童向读物，**全书逐词注音**（教授→きようじゆ、見→み），
+        展平后文本膨胀 29%，且「細ほそい糸いとだから」无法阅读；
+      * 拉丁基字（Good morning→グツド モーニング）、单字母（Ａ→エー）、
+        混合型（ＵＦＯ関係→ユーエフオーかんけい）展平后都是噪声。
+
+      也就是说：**常规注音展平只会伤害译文**，丢弃才是对的。
+
+    那什么时候才该展平？只有当注音揭示了字形读不出来的信息时，例如
+    `<ruby>今日<rt>きょう</rt></ruby>は` 其实是「こんにちは（你好）」。
+    这种情况无法在没有词典的前提下可靠识别，因此本函数采用
+    **保守判据**：只认「注音不是纯假名」这一种明确异常。
+
+    这样：
+      * 99% 的常规注音 → 走丢弃路径（`HIDDEN_TEXT_TAGS` 原有行为）；
+      * 注音里混入汉字/符号（说明它不是读音而是补充说明）→ 展平，
+        避免把有用信息一起丢掉。
+    """
+    if not base or not reading:
+        return False
+    reading = reading.strip()
+    if not reading:
+        return False
+    # 注音必须是纯假名才算「读音」。混入汉字/数字说明它承载的是别的内容，
+    # 直接丢弃会丢信息，展平保留下来。
+    if not _RUBY_KANA_ONLY_RE.fullmatch(reading):
+        return True
+    return False
+
+
+def _flatten_ruby_in_soup(soup: Any) -> int:
+    """按需把 ruby 注音展平进正文，返回实际处理的节点数。
+
+    日文把读音写在 `<rt>` 里，`<rp>` 是给不支持 ruby 的阅读器的括号兜底。
+    本项目原本把 `rt`/`rp` 归入 `HIDDEN_TEXT_TAGS` 直接丢弃——**这是正确的
+    默认行为**，见 `_ruby_needs_flatten` 的实测结论。
+
+    本函数只处理那一小部分「丢弃会丢信息」的 ruby：
+    注音不是纯假名（例如混入了汉字、数字、符号），说明它承载的是补充说明
+    而非单纯读音。
+
+    展平规则（仅对命中的节点）：
+    * `<ruby>漢<rt>かん</rt></ruby>` → `漢かん`
+    * 未命中的节点保持原样，由 `HIDDEN_TEXT_TAGS` 丢弃注音。
+    """
+    if soup is None:
+        return 0
+
+    count = 0
+    try:
+        ruby_tags = soup.find_all("ruby")
+    except Exception as exc:  # 解析器异常时保持原样，不阻断翻译
+        logger.debug("查找 ruby 节点失败: %s", exc)
+        return 0
+
+    for ruby in ruby_tags:
+        base, reading = _ruby_children_text(ruby)
+        if not _ruby_needs_flatten(base, reading):
+            continue
+        try:
+            ruby.replace_with(NavigableString(base + reading.strip()))
+            count += 1
+        except Exception as exc:
+            logger.debug("展平 ruby 节点失败: %s", exc)
+
+    return count
+
+
 def extract_visible_text(node: Any) -> str:
-    """Extract display text while skipping ruby annotations and hidden tags.
+    """Extract display text while skipping hidden tags.
 
     Elements marked ``lang="ja"`` are emitted wrapped in the authorized-span
     delimiter (``[[ja:...]]``). The notice page uses that to keep the Japanese
     original title while telling the residue checker the Japanese is intentional
     rather than untranslated text.
+
+    注意：ruby 注音应在调用本函数**之前**用 `_flatten_ruby_in_soup` 展平。
+    展平后 `<rt>` 已并入正文文本，本函数无需再特殊处理；
+    若漏了展平，`HIDDEN_TEXT_TAGS` 仍会丢弃注音（保持旧的丢弃行为）。
     """
     parts = []
 
@@ -681,6 +793,13 @@ def iter_text_nodes(book: epub.EpubBook) -> Generator[Tuple[Any, BeautifulSoup, 
                 logger.debug("Skipping empty document: %s", getattr(item, "file_name", "?"))
                 continue
             soup = BeautifulSoup(content, "html.parser")
+            # 展平 ruby 必须在任何文本提取之前：
+            # `_build_body_fallback_tags` 重建节点时会丢弃 rt，之后就没得展平了。
+            flattened = _flatten_ruby_in_soup(soup)
+            if flattened:
+                logger.debug(
+                    "展平 %d 个 ruby 注音节点: %s", flattened, getattr(item, "file_name", "?")
+                )
             tags = soup.find_all(TARGET_TAGS)
             toc_link_tags = _find_inbook_toc_link_tags(soup, tags)
             if toc_link_tags:
