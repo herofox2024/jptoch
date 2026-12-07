@@ -6634,6 +6634,24 @@ JSON 顶层字段：
         self._warn_if_name_variants(translated_texts)
         # 英文残留：普通名词/动词没翻译，直接夹在中文句子里。
         self._warn_if_english_residue(translated_texts)
+        # 中文排版：引号全半角混用、连续标点、汉字间空格、括号不配对。
+        self._warn_if_layout_issues(translated_texts)
+
+    def _warn_if_layout_issues(self, translated_texts: List[str]) -> None:
+        """整书级中文排版扫描（纯机械规则，无 API 开销）。
+
+        四类问题：引号全半角混用、连续标点、汉字间多余空格、括号不配对。
+        这些都影响成书观感，但靠人工读几十万字去找极其费时。
+
+        只告警、不阻塞——排版问题不影响文本正确性，且部分属于原书风格。
+        """
+        warning = tq.layout_scan_warning(translated_texts)
+        if not warning:
+            self._set_stat("layout_issue_flag", 0)
+            return
+        self._set_stat("layout_issue_flag", 1)
+        self._set_stat("layout_issue_total", int(warning["total"]))
+        logger.warning("中文排版告警: %s", warning["message"])
 
     def _warn_if_english_residue(self, translated_texts: List[str]) -> None:
         """整书级英文残留告警。

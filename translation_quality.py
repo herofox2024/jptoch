@@ -1514,3 +1514,249 @@ def english_residue_warning(
     }
 
 
+# ---------------------------------------------------------------------------
+# 中文排版扫描
+# ---------------------------------------------------------------------------
+#
+# 四类纯机械规则，不需要模型、不需要上下文，命中即确定。
+# 这些问题的共同点是「机器翻译常见、人工校对一眼能看出」，但靠读全文找
+# 极其费时——尤其是一本书几十万字时。
+#
+# 判定原则：**只报确定的问题，不报可疑的问题**。每条都要能解释清楚
+# 「为什么这是错的」，否则宁可放过。
+
+# 全角/半角引号混用：正文里同时出现 “ ” 与 " 时，通常是机器翻译换行
+# 或分段造成的。纯英文段落全用半角是正常的，所以要求「两者并存」才报。
+#
+# 实测教训：早期版本只要「存在 ≥1 个半角引号」就报，结果全书 3132 个全角
+# 引号里夹了 1 个半角引号（多半是某个缩写或笔误），直接产出 6379 条告警。
+# 真正该报的是「半角引号成规模出现」，因此加了比例门槛。
+_FULL_QUOTE_CHARS = "“”‘’「」『』"
+_HALF_QUOTE_CHARS = '"\''
+_HALF_QUOTE_MIN_SHARE = 0.02  # 半角引号占比低于 2% 视为个例噪声，不报
+
+# 连续标点：中文规范里不出现 。。 ！？ 这类叠用（省略号 …… 和破折号 —— 除外）。
+_REPEATED_PUNCT_RE = re.compile(r"([，。；：！？、])\1+")
+
+# 汉字之间的多余空格：机器翻译按词切分时常留下 "他 说 道" 这种空格。
+# 只针对「汉字 空格 汉字」，避免误伤中英混排（"使用 EPUB 格式" 是正常的）。
+_CJK_SPACE_CJK_RE = re.compile(r"([\u4e00-\u9fff])[ \t]+([\u4e00-\u9fff])")
+
+# 目录页/标题清单的特征：原文里本来就用空格分隔条目，不能算「多余空格」。
+# 例如「目 录」「序 章」「第一章 箱根会」「封面 目录 后记」。
+_CJK_SPACE_IGNORE_LEFT = frozenset("录序章节目次封面后记解说正文卷回幕")
+_CJK_SPACE_IGNORE_PATTERNS = (
+    re.compile(r"^目\s*录$"),
+    re.compile(r"^序\s*章$"),
+    re.compile(r"^第[一二三四五六七八九十百零〇\d]+\s*[章节回幕卷]"),
+    re.compile(r"^(封面|封底|后记|解说|目次)\s"),
+    re.compile(r"^(序|终)\s*章$"),
+)
+
+# 括号不配平：全角括号必须成对。计数法（左括号数 != 右括号数）即可发现
+# 绝大多数问题，且不会误报正常的嵌套。
+_BRACKET_PAIRS = (("（", "）"), ("【", "】"), ("〔", "〕"))
+
+
+def find_quote_style_mix(text: str) -> List[Dict[str, Any]]:
+    """全角与半角引号混用：返回命中的上下文片段。
+
+    只在半角引号达到一定占比时才报——零星一两个半角引号属于个例噪声，
+    会造成大量无意义告警。
+    """
+    if not text:
+        return []
+    full_count = sum(text.count(ch) for ch in _FULL_QUOTE_CHARS)
+    half_count = sum(text.count(ch) for ch in _HALF_QUOTE_CHARS)
+    total = full_count + half_count
+    # 纯英文对话用半角、纯中文用全角都正常，必须两者都有才可疑
+    if full_count == 0 or half_count == 0 or total == 0:
+        return []
+    if half_count / total < _HALF_QUOTE_MIN_SHARE:
+        return []
+
+    findings: List[Dict[str, Any]] = []
+    for match in re.finditer(r"[\"'“”]", text):
+        ch = match.group(0)
+        start = max(0, match.start() - 20)
+        end = min(len(text), match.end() + 20)
+        findings.append(
+            {
+                "char": ch,
+                "position": match.start(),
+                "context": re.sub(r"\s+", " ", text[start:end]).strip(),
+            }
+        )
+    return findings
+
+
+def find_repeated_punctuation(text: str) -> List[Dict[str, Any]]:
+    """连续重复的中文标点，如「。。」「！！」。
+
+    书名号内的重复标点不算：作品名「复活！！虹北学园文艺部」里的
+    感叹号是原题的一部分，不应改。
+    """
+    if not text:
+        return []
+    findings: List[Dict[str, Any]] = []
+    for match in _REPEATED_PUNCT_RE.finditer(text):
+        start = max(0, match.start() - 20)
+        end = min(len(text), match.end() + 20)
+        context = re.sub(r"\s+", " ", text[start:end]).strip()
+        # 判断是否落在书名号/引号引用的作品名内
+        before = text[max(0, match.start() - 40): match.start()]
+        if before.count("《") > before.count("》"):
+            continue
+        findings.append(
+            {
+                "punct": match.group(1),
+                "repeated": match.group(0),
+                "count": len(match.group(0)),
+                "context": context,
+            }
+        )
+    return findings
+
+
+def _is_toc_style_spacing(context: str, left: str, right: str) -> bool:
+    """判断这处空格是否属于「目录/标题条目分隔」，而非翻译残留。
+
+    实测（《她追了过来》《旗手的方程式》）：
+    目录页原本就是「目 录」「序 章」「第一章 箱根会」这种排版，
+    它们会被「汉字 空格 汉字」规则全部命中，产生几十条无意义告警。
+    """
+    snippet = context.strip()
+    if not snippet:
+        return False
+    # 目录关键词紧邻空格：如「目 录」「序 章」「封面 目录」
+    if left in _CJK_SPACE_IGNORE_LEFT and right in _CJK_SPACE_IGNORE_LEFT:
+        return True
+    for pattern in _CJK_SPACE_IGNORE_PATTERNS:
+        if pattern.search(snippet):
+            return True
+    # 「第一章 箱根会」这类：左字是章序号且右侧紧跟空格
+    if left in "章回幕卷节" and right:
+        return True
+    return False
+
+
+def find_cjk_spacing(text: str) -> List[Dict[str, Any]]:
+    """汉字之间多余的空格，如「他 说 道」。
+
+    目录页的条目分隔（「目 录」「封面 目录 旗手的方程式 后记 解说」）不算。
+
+    实测难点：目录页是一整串「标题 标题 标题」，且这种串往往**没有句末
+    标点**，靠切句或密度都难判断（一串 60 字的目录里密度同样很低）。
+    最终改用**局部窗口密度**：以每处空格为中心取 ±40 字窗口，
+    窗口内如果空格出现得又密又均匀，就是目录式排版，不是句中残留。
+    正常句子里的多余空格（「夏洛克 福尔摩斯」）窗口内只有 1~2 处。
+    """
+    if not text:
+        return []
+
+    findings: List[Dict[str, Any]] = []
+    matches = list(_CJK_SPACE_CJK_RE.finditer(text))
+    if not matches:
+        return []
+
+    for match in matches:
+        # 取邻近 ±40 字的窗口，统计该窗口内有多少处同类空格
+        window_start = max(0, match.start() - 40)
+        window_end = min(len(text), match.end() + 40)
+        window = text[window_start:window_end]
+        window_hits = len(_CJK_SPACE_CJK_RE.findall(window))
+        cjk_in_window = len(re.findall(r"[\u4e00-\u9fff]", window))
+
+        # 目录式排版：窗口内空格密集（平均每 8 个汉字就有一处空格）。
+        # 实测标定：《旗手的方程式》目录串 ratio≈6.1，
+        # 正常句子（「夏洛克 福尔摩斯」）ratio≈9.5，取 8 作分界。
+        if cjk_in_window and window_hits >= 3 and (cjk_in_window / window_hits) <= 8:
+            continue
+
+        start = max(0, match.start() - 15)
+        end = min(len(text), match.end() + 15)
+        context = re.sub(r"\s+", " ", text[start:end]).strip()
+        if _is_toc_style_spacing(context, match.group(1), match.group(2)):
+            continue
+        findings.append(
+            {
+                "left": match.group(1),
+                "right": match.group(2),
+                "context": context,
+            }
+        )
+    return findings
+
+
+def find_unbalanced_brackets(text: str) -> List[Dict[str, Any]]:
+    """括号数量不配对，如只有「（」没有「）」。"""
+    if not text:
+        return []
+    findings: List[Dict[str, Any]] = []
+    for left, right in _BRACKET_PAIRS:
+        opened = text.count(left)
+        closed = text.count(right)
+        if opened != closed:
+            findings.append(
+                {
+                    "pair": f"{left}{right}",
+                    "opened": opened,
+                    "closed": closed,
+                    "diff": opened - closed,
+                }
+            )
+    return findings
+
+
+def layout_scan_warning(
+    translated_texts: List[str],
+    *,
+    min_total: int = 1,
+) -> Optional[Dict[str, Any]]:
+    """整书级中文排版扫描。返回 None 表示未发现问题。
+
+    只告警、不阻塞：排版问题不影响文本正确性，但影响成书观感。
+    每一项都给出具体上下文，便于人工快速核对。
+    """
+    joined = "\n".join(str(t or "") for t in translated_texts or [])
+    if not joined.strip():
+        return None
+
+    quotes = find_quote_style_mix(joined)
+    repeated = find_repeated_punctuation(joined)
+    spacing = find_cjk_spacing(joined)
+    brackets = find_unbalanced_brackets(joined)
+
+    total = len(quotes) + len(repeated) + len(spacing) + sum(
+        abs(item["diff"]) for item in brackets
+    )
+    if total < max(1, int(min_total)):
+        return None
+
+    parts = []
+    if quotes:
+        sample = quotes[0]["context"]
+        parts.append(f"引号全半角混用 {len(quotes)} 处（例：{sample}）")
+    if repeated:
+        sample = repeated[0]["repeated"]
+        parts.append(f"连续标点 {len(repeated)} 处（例：「{sample}」）")
+    if spacing:
+        sample = spacing[0]["context"]
+        parts.append(f"汉字间多余空格 {len(spacing)} 处（例：{sample}）")
+    if brackets:
+        detail = "、".join(
+            f"{item['pair']} 左{item['opened']}/右{item['closed']}" for item in brackets
+        )
+        parts.append(f"括号不配对（{detail}）")
+
+    return {
+        "kind": "layout_issues",
+        "quotes": quotes,
+        "repeated_punct": repeated,
+        "cjk_spacing": spacing,
+        "brackets": brackets,
+        "total": total,
+        "message": "发现中文排版问题：" + "；".join(parts) + "。",
+    }
+
+

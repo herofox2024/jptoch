@@ -35,6 +35,11 @@ CONFIG_DEFAULTS: Dict[str, Any] = {
     "enable_thinking": False,
     "enable_proofread": True,
     "enable_polish": False,
+    # 独立校对阶段：在回填正文前，用全书视角统一校对一轮。
+    # 与 enable_proofread 的区别：后者是「翻译时顺带校对当前批次」，
+    # 这个开关是「全部译完后单独校一遍」，能发现跨批次的一致性漂移。
+    # 默认关闭，避免改变现有行为。
+    "enable_proofread_stage": False,
     "proofread_genre": "auto",
     "proofread_tone": "auto",
     "proofread_provider": "",
@@ -98,6 +103,7 @@ BOOL_KEYS = {
     "pre_extract_glossary",
     "enable_thinking",
     "enable_proofread",
+    "enable_proofread_stage",
     "enable_polish",
     "allow_text_cache_reuse",
     "enable_prompt_examples",

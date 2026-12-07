@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """EPUB book-level translation helpers for the QML/V4 workflow."""
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -15,6 +16,30 @@ CleanTitle = Callable[[str], str]
 RefusalCheck = Callable[[str], bool]
 
 
+def make_segment_id(doc_index: int, text: str, occurrence: int) -> str:
+    """为一段待译文本生成稳定片段 ID。
+
+    设计要点（为什么不用「纯文本哈希」也不用「纯位置序号」）：
+
+    * 纯文本哈希：同一句话在书里出现多次时（感叹词、重复对白、
+      章节分隔符）会撞成同一个 key，回写时同一句译文被写到所有位置，
+      或者缓存命中把 A 段的译文填进 B 段。
+    * 纯位置序号：只要上游少取/多取一段（图把句子切开、某个 tag
+      被判成不可译），后面全部错位——错一位就是整本书的译文错配。
+
+    因此用 `doc_index + 文本内容 + 同文档内的出现序号` 三者组合：
+
+    * `doc_index` 隔离不同 XHTML 文件，天然不会跨章错配；
+    * `text` 保证内容变了 ID 就变（改原文不会误用旧缓存）；
+    * `occurrence` 区分同一文件里重复出现的相同文本。
+
+    这样得到的 ID 既能在同一本书内唯一确定一段，又对「文件内顺序小范围
+    变动」保持稳定（只要该文本在文件内的第 N 次出现没变）。
+    """
+    digest = hashlib.sha1(str(text or "").encode("utf-8")).hexdigest()[:16]
+    return f"d{int(doc_index)}-{digest}-{int(occurrence)}"
+
+
 @dataclass
 class BookTextPlan:
     docs: List[Any]
@@ -23,6 +48,9 @@ class BookTextPlan:
     text_tag_map: List[Any]
     toc_indices_start: int
     toc_indices_end: int
+    # 与 all_texts 一一对应的片段 ID；索引 i 的 ID 即 segment_ids[i]。
+    # 保留平行列表而不是替换 all_texts，是为了兼容既有的按位置取用逻辑。
+    segment_ids: List[str] = field(default_factory=list)
 
     @property
     def total_texts(self) -> int:
@@ -31,6 +59,19 @@ class BookTextPlan:
     @property
     def total_chars(self) -> int:
         return sum(len(text) for text in self.all_texts) or 1
+
+    def id_to_text(self) -> Dict[str, str]:
+        """片段 ID → 原文，便于按 ID 构造翻译任务。"""
+        if not self.segment_ids:
+            return {}
+        return dict(zip(self.segment_ids, self.all_texts, strict=False))
+
+    def text_to_ids(self) -> Dict[str, List[str]]:
+        """原文 → 该文本对应的全部片段 ID（用于诊断重复段落）。"""
+        mapping: Dict[str, List[str]] = {}
+        for seg_id, text in zip(self.segment_ids, self.all_texts, strict=False):
+            mapping.setdefault(text, []).append(seg_id)
+        return mapping
 
 
 @dataclass
@@ -69,8 +110,16 @@ class BookTranslationService:
         ordered_results: Optional[List[Optional[str]]],
         clean_title: CleanTitle,
         looks_like_refusal: RefusalCheck,
+        translations_by_id: Optional[Dict[str, str]] = None,
     ) -> None:
-        apply_translations_to_book(plan, results, ordered_results, clean_title, looks_like_refusal)
+        apply_translations_to_book(
+            plan,
+            results,
+            ordered_results,
+            clean_title,
+            looks_like_refusal,
+            translations_by_id=translations_by_id,
+        )
 
     def build_toc_translation_map(
         self,
@@ -79,8 +128,23 @@ class BookTranslationService:
         ordered_results: Optional[List[Optional[str]]],
         clean_title: CleanTitle,
         looks_like_refusal: RefusalCheck,
+        translations_by_id: Optional[Dict[str, str]] = None,
     ) -> Dict[str, str]:
-        return build_toc_translation_map(plan, results, ordered_results, clean_title, looks_like_refusal)
+        return build_toc_translation_map(
+            plan,
+            results,
+            ordered_results,
+            clean_title,
+            looks_like_refusal,
+            translations_by_id=translations_by_id,
+        )
+
+    def coverage_report(
+        self,
+        plan: BookTextPlan,
+        translations_by_id: Dict[str, str],
+    ) -> Dict[str, Any]:
+        return coverage_report(plan, translations_by_id)
 
     def scan_japanese_residue(self, docs: List[Any]) -> JapaneseResidueScan:
         return scan_japanese_residue_in_docs(docs)
@@ -92,8 +156,25 @@ class BookTranslationService:
 def build_book_text_plan(docs: List[Any], toc_titles: List[str]) -> BookTextPlan:
     all_texts: List[str] = []
     text_tag_map: List[Any] = []
+    segment_ids: List[str] = []
+
+    def _emit(doc_index: int, counter: Dict[str, int], raw: str) -> None:
+        """登记一段待译文本并分配片段 ID。
+
+        `doc_index` 与 `counter` 作为显式参数传入，而不是闭包捕获外层
+        循环变量——闭包捕获循环变量在 Python 里是延迟绑定的经典陷阱
+        （ruff B023），虽然这里是在循环体内定义、当前不会出错，
+        但显式传参能保证语义不受函数定义位置影响。
+        """
+        seen = counter.get(raw, 0)
+        counter[raw] = seen + 1
+        all_texts.append(raw)
+        segment_ids.append(make_segment_id(doc_index, raw, seen))
 
     for doc_idx, (_, _, tags) in enumerate(docs):
+        # 同一文件内的出现计数：相同文本第 N 次出现得到不同 ID。
+        occurrence_counter: Dict[str, int] = {}
+
         for tag in tags:
             anchors = tag.find_all("a")
             if len(anchors) > 1:
@@ -101,7 +182,7 @@ def build_book_text_plan(docs: List[Any], toc_titles: List[str]) -> BookTextPlan
                 for node in tag.find_all(string=True):
                     raw = str(node).strip()
                     if is_translatable(raw):
-                        all_texts.append(raw)
+                        _emit(doc_idx, occurrence_counter, raw)
                         node_records.append((node, raw))
                 if node_records:
                     text_tag_map.append(("multi_anchor", doc_idx, tag, node_records))
@@ -109,12 +190,15 @@ def build_book_text_plan(docs: List[Any], toc_titles: List[str]) -> BookTextPlan
 
             text = extract_visible_text(tag)
             if is_translatable(text):
-                all_texts.append(text)
+                _emit(doc_idx, occurrence_counter, text)
                 mode = "single_anchor" if len(anchors) == 1 else "plain"
                 text_tag_map.append((mode, doc_idx, tag, text))
 
     toc_indices_start = len(all_texts)
-    all_texts.extend(toc_titles or [])
+    # 目录标题也分配 ID，且用独立的 doc_idx 标记（-1），避免与正文撞号。
+    toc_counter: Dict[str, int] = {}
+    for toc_title in toc_titles or []:
+        _emit(-1, toc_counter, toc_title)
     toc_indices_end = len(all_texts)
 
     return BookTextPlan(
@@ -124,7 +208,92 @@ def build_book_text_plan(docs: List[Any], toc_titles: List[str]) -> BookTextPlan
         text_tag_map=text_tag_map,
         toc_indices_start=toc_indices_start,
         toc_indices_end=toc_indices_end,
+        segment_ids=segment_ids,
     )
+
+
+def coverage_report(
+    plan: BookTextPlan,
+    translations_by_id: Dict[str, str],
+) -> Dict[str, Any]:
+    """按片段 ID 统计翻译覆盖率，并列出缺译/空译的片段。
+
+    这是片段 ID 最主要的用途：**只有按 ID 核对，才能确定哪一段没译**。
+
+    按位置或按总字数核对都会漏报：
+    - 总字数只能说明「大概译了这么多」，发现不了某一段空着；
+    - 按原文文本核对遇到重复段落会互相顶替，看起来全都译了。
+
+    返回结构：
+        {
+          "total": 总片段数,
+          "translated": 非空译文数,
+          "missing": 缺译片段 ID 列表,
+          "empty": 译文为空的片段 ID 列表,
+          "duplicated_source": {原文: [片段 ID...]},   # 重复段落诊断
+          "coverage": 覆盖率(0~1),
+        }
+    """
+    ids = list(plan.segment_ids or [])
+    total = len(ids)
+    missing: List[str] = []
+    empty: List[str] = []
+    translated = 0
+
+    for seg_id in ids:
+        value = translations_by_id.get(seg_id)
+        if value is None:
+            missing.append(seg_id)
+        elif not str(value).strip():
+            empty.append(seg_id)
+        else:
+            translated += 1
+
+    # 同一原文对应多个 ID 的情况：这类段落最容易在按文本回填时出错。
+    duplicated = {
+        text: seg_ids
+        for text, seg_ids in (plan.text_to_ids() or {}).items()
+        if len(seg_ids) > 1
+    }
+
+    return {
+        "total": total,
+        "translated": translated,
+        "missing": missing,
+        "empty": empty,
+        "duplicated_source": duplicated,
+        "coverage": (translated / total) if total else 1.0,
+    }
+
+
+def _resolve_translation(
+    plan: "BookTextPlan",
+    original: str,
+    index: int,
+    results: Dict[str, str],
+    ordered_results: Optional[List[Optional[str]]],
+    translations_by_id: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
+    """按「片段 ID → 位置 → 原文文本」的优先级取译文。
+
+    优先级设计的理由：
+
+    1. **片段 ID（首选）**：`plan.segment_ids[index]` 唯一确定这一段，
+       同一句话出现多次也不会串位。这是唯一可靠的配对依据。
+    2. **位置索引（回退）**：兼容不提供 ID 的旧调用方（如单元测试、
+       外部脚本），只能保证「调用方与生产方顺序完全一致」时才正确。
+    3. **原文文本（最后手段）**：兼容只有 `{原文: 译文}` 的旧缓存。
+       对重复段落会退化——所有相同原文都渲染成同一句译文，
+       属于已知限制，仅用于兜底。
+    """
+    ids = plan.segment_ids or []
+    if translations_by_id and index < len(ids):
+        seg_id = ids[index]
+        value = translations_by_id.get(seg_id)
+        if value is not None and str(value).strip():
+            return value
+
+    return _ordered_translation(original, index, results, ordered_results)
 
 
 def _ordered_translation(
@@ -172,6 +341,7 @@ def _build_body_heading_translation_map(
     ordered_results: Optional[List[Optional[str]]],
     clean_title: CleanTitle,
     looks_like_refusal: RefusalCheck,
+    translations_by_id: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
     """Use translated body headings as the canonical title for matching TOC entries."""
     toc_keys = {_title_match_key(title) for title in plan.toc_titles or [] if _title_match_key(title)}
@@ -187,7 +357,9 @@ def _build_body_heading_translation_map(
 
         tag_name = str(getattr(tag, "name", "") or "").lower()
         for original in originals:
-            translated = _ordered_translation(original, ordered_cursor, results, ordered_results)
+            translated = _resolve_translation(
+                plan, original, ordered_cursor, results, ordered_results, translations_by_id
+            )
             ordered_cursor += 1
             key = _title_match_key(original)
             if tag_name not in {"h1", "h2", "h3", "h4", "h5", "h6"} or key not in toc_keys:
@@ -213,6 +385,7 @@ def apply_translations_to_book(
     ordered_results: Optional[List[Optional[str]]],
     clean_title: CleanTitle,
     looks_like_refusal: RefusalCheck,
+    translations_by_id: Optional[Dict[str, str]] = None,
 ) -> None:
     toc_title_set = set(plan.toc_titles or [])
     heading_translations = _build_body_heading_translation_map(
@@ -221,6 +394,7 @@ def apply_translations_to_book(
         ordered_results,
         clean_title,
         looks_like_refusal,
+        translations_by_id=translations_by_id,
     )
     ordered_cursor = 0
 
@@ -229,7 +403,9 @@ def apply_translations_to_book(
         if mode == "multi_anchor":
             node_records = record[3]
             for node, original in node_records:
-                translated = _ordered_translation(original, ordered_cursor, results, ordered_results)
+                translated = _resolve_translation(
+                    plan, original, ordered_cursor, results, ordered_results, translations_by_id
+                )
                 ordered_cursor += 1
                 translated = heading_translations.get(_title_match_key(original), translated)
                 translated = _clean_node_translation(
@@ -246,7 +422,9 @@ def apply_translations_to_book(
             continue
 
         original = record[3]
-        translated = _ordered_translation(original, ordered_cursor, results, ordered_results)
+        translated = _resolve_translation(
+            plan, original, ordered_cursor, results, ordered_results, translations_by_id
+        )
         ordered_cursor += 1
         translated = heading_translations.get(_title_match_key(original), translated)
         translated = _clean_node_translation(
@@ -279,6 +457,7 @@ def build_toc_translation_map(
     ordered_results: Optional[List[Optional[str]]],
     clean_title: CleanTitle,
     looks_like_refusal: RefusalCheck,
+    translations_by_id: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
     toc_translations: Dict[str, str] = {}
     heading_translations = _build_body_heading_translation_map(
@@ -287,12 +466,15 @@ def build_toc_translation_map(
         ordered_results,
         clean_title,
         looks_like_refusal,
+        translations_by_id=translations_by_id,
     )
     for index in range(plan.toc_indices_start, plan.toc_indices_end):
         original = plan.all_texts[index]
         translated = heading_translations.get(_title_match_key(original))
         if not translated:
-            translated = _ordered_translation(original, index, results, ordered_results)
+            translated = _resolve_translation(
+                plan, original, index, results, ordered_results, translations_by_id
+            )
         if not translated:
             continue
         cleaned_title = clean_title(translated)

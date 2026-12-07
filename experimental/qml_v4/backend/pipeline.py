@@ -8,6 +8,7 @@ the pure workflow stages so the bridge does not grow into one large procedure.
 from __future__ import annotations
 
 import logging
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -133,6 +134,10 @@ class PipelineContext:
     texts: List[str] = field(default_factory=list)
     results: Dict[str, str] = field(default_factory=dict)
     ordered_results: List[Optional[str]] = field(default_factory=list)
+    # 片段 ID → 译文。这是回填正文的首选依据：
+    # `results`（按原文）遇到重复段落会互相顶替，
+    # `ordered_results`（按位置）一旦顺序错位就全盘皆错。
+    translations_by_id: Dict[str, str] = field(default_factory=dict)
     repair_report: Any = None
     residue_scan: Any = None
     toc_translations: Dict[str, str] = field(default_factory=dict)
@@ -367,6 +372,40 @@ class ApplyBookTranslationsStage(PipelineStage):
     def __init__(self, enabled: bool = True):
         super().__init__("book_apply", enabled)
 
+    @staticmethod
+    def _derive_translations_by_id(ctx: PipelineContext) -> Dict[str, str]:
+        """从 ordered_results 派生「片段 ID → 译文」映射。
+
+        `ordered_results` 与 `text_plan.all_texts` 是平行列表（同一顺序），
+        因此可以用 `text_plan.segment_ids[i]` 给第 i 条译文打上稳定 ID。
+
+        这样做的价值：
+        - 回填时按 ID 取译文，重复段落不会互相顶替；
+        - 覆盖率核对能精确定位「哪一段没译」；
+        - 将来拆分 Agent 并行时，各 Agent 的产出可以直接按 ID 合并。
+
+        调用方若已显式提供 `translations_by_id`（例如从断点恢复，
+        或由并行 Agent 汇总），则以调用方的为准，不覆盖。
+        """
+        if ctx.translations_by_id:
+            return ctx.translations_by_id
+
+        plan = ctx.text_plan
+        ids = list(getattr(plan, "segment_ids", None) or [])
+        if not ids or not ctx.ordered_results:
+            return {}
+
+        derived: Dict[str, str] = {}
+        for index, translated in enumerate(ctx.ordered_results):
+            if index >= len(ids):
+                break
+            if translated is None:
+                continue
+            value = str(translated)
+            if value.strip():
+                derived[ids[index]] = value
+        return derived
+
     def process(self, ctx: PipelineContext) -> PipelineContext:
         if not self.enabled:
             logger.debug("[book_apply] stage disabled; skipping")
@@ -376,19 +415,44 @@ class ApplyBookTranslationsStage(PipelineStage):
 
         clean_title = ctx.extra["clean_title"]
         looks_like_refusal = ctx.extra["looks_like_refusal"]
+
+        ctx.translations_by_id = self._derive_translations_by_id(ctx)
+
         ctx.book_service.apply_translations(
             ctx.text_plan,
             ctx.results,
             ctx.ordered_results,
             clean_title,
             looks_like_refusal,
+            translations_by_id=ctx.translations_by_id,
         )
+
+        # 按片段 ID 核对覆盖率：只有按 ID 才找得出「哪一段没译」。
+        try:
+            report = ctx.book_service.coverage_report(ctx.text_plan, ctx.translations_by_id)
+            ctx.extra["coverage"] = report
+            if report.get("missing"):
+                logger.warning(
+                    "[book_apply] 存在 %d 个缺译片段，示例: %s",
+                    len(report["missing"]),
+                    report["missing"][:5],
+                )
+            if report.get("empty"):
+                logger.warning(
+                    "[book_apply] 存在 %d 个空译片段，示例: %s",
+                    len(report["empty"]),
+                    report["empty"][:5],
+                )
+        except Exception as exc:  # 覆盖率统计失败不应阻断翻译
+            logger.debug("[book_apply] 覆盖率统计失败: %s", exc)
+
         ctx.repair_report = ctx.book_service.repair_known_katakana_terms(ctx.docs)
         ctx.residue_scan = ctx.book_service.scan_japanese_residue(ctx.docs)
         logger.info(
-            "[book_apply] repaired=%s, residue=%s",
+            "[book_apply] repaired=%s, residue=%s, by_id=%s",
             getattr(ctx.repair_report, "repaired_total", 0),
             getattr(ctx.residue_scan, "blocking_total", 0),
+            len(ctx.translations_by_id),
         )
         return ctx
 
@@ -419,6 +483,7 @@ class FinalizeBookContentStage(PipelineStage):
             ctx.ordered_results,
             clean_title,
             looks_like_refusal,
+            translations_by_id=ctx.translations_by_id,
         )
         if ctx.toc_translations:
             apply_toc_translations(ctx.book, ctx.toc_translations)
@@ -454,6 +519,171 @@ class FinalizeBookContentStage(PipelineStage):
         return ctx
 
 
+class ProofreadStage(PipelineStage):
+    """独立校对 Agent：在回填正文前，对全书译文做一轮统一校对。
+
+    为什么把校对从翻译流程里拆出来：
+
+    原先校对能力（`_proofread_translation` / `_proofread_translations_batch`）
+    是**内联在翻译过程中**的——每译完一批，顺手检查这一批有没有问题。
+    这带来三个限制：
+
+    1. **视野窄**：只能看到当前批次和前后各一段，看不到全书。
+       同一个专名在第 3 章被译成 A、第 9 章被译成 B，
+       这种跨批次漂移单批校对发现不了。
+    2. **无法独立评估**：校对用了多少 token、改动了多少段，
+       混在翻译统计里看不清楚。
+    3. **无法单独关闭或重跑**：想"只重做校对不重做翻译"做不到。
+
+    拆成独立 Stage 后，校对拿到的是**全书的译文集合**，
+    可以按全书视角做一致性检查，也可以单独重跑。
+
+    设计约束：
+    - 默认关闭，避免改变现有用户的行为；由配置项 `enable_proofread_stage` 开启。
+    - 校对只改「被判定有问题」的片段，不改正常片段（最小编辑原则）。
+    - 按片段 ID 写回，因此重复段落不会互相覆盖。
+    - 任何异常都不阻断流程：校对属于质量增强，不应让整本书翻译失败。
+    """
+
+    def __init__(self, enabled: bool = True):
+        super().__init__("proofread", enabled)
+
+    def process(self, ctx: PipelineContext) -> PipelineContext:
+        if not self.enabled:
+            logger.debug("[proofread] stage disabled; skipping")
+            return ctx
+
+        translator = ctx.translator
+        if translator is None:
+            logger.debug("[proofread] no translator; skipping")
+            return ctx
+        if not bool(getattr(translator, "enable_proofread", False)):
+            logger.debug("[proofread] translator.enable_proofread is off; skipping")
+            return ctx
+
+        plan = ctx.text_plan
+        if plan is None:
+            logger.debug("[proofread] no text_plan; skipping")
+            return ctx
+
+        # 校对需要「片段 ID → 译文」映射。若上游还没派生（例如校对被排在
+        # 回填之前），这里自行派生，避免依赖阶段顺序。
+        if not ctx.translations_by_id:
+            ctx.translations_by_id = ApplyBookTranslationsStage._derive_translations_by_id(ctx)
+
+        ids = list(getattr(plan, "segment_ids", None) or [])
+        by_id = dict(ctx.translations_by_id or {})
+        if not ids or not by_id:
+            logger.debug("[proofread] nothing to proofread; skipping")
+            return ctx
+
+        # 按 ID 顺序构造校对输入；缺译的片段跳过（由覆盖率报告负责指出）。
+        items: List[Dict[str, Any]] = []
+        seg_to_original: Dict[str, str] = {}
+        for index, seg_id in enumerate(ids):
+            if index >= len(plan.all_texts):
+                break
+            original = plan.all_texts[index]
+            draft = by_id.get(seg_id)
+            if draft is None or not str(draft).strip():
+                continue
+            issues = self._collect_issues(original, str(draft))
+            if not issues:
+                continue
+            seg_to_original[seg_id] = original
+            items.append(
+                {
+                    "idx": len(items),
+                    "seg_id": seg_id,
+                    "src": original,
+                    "draft": str(draft),
+                    "issues": issues,
+                }
+            )
+
+        if not items:
+            logger.info("[proofread] no issues found; nothing to fix")
+            ctx.extra["proofread_report"] = {"checked": 0, "fixed": 0}
+            return ctx
+
+        logger.info("[proofread] checking %d segments with issues", len(items))
+
+        fixed_count = 0
+        try:
+            results = translator._proofread_translations_batch(items)
+        except Exception as exc:  # 校对失败不阻断翻译
+            logger.warning("[proofread] batch proofread failed: %s", exc)
+            ctx.extra["proofread_report"] = {"checked": len(items), "fixed": 0, "error": str(exc)}
+            return ctx
+
+        if not results:
+            logger.info("[proofread] model returned no revisions")
+            ctx.extra["proofread_report"] = {"checked": len(items), "fixed": 0}
+            return ctx
+
+        # 按 idx → seg_id 写回，而不是按原文文本写回：
+        # 重复段落会拿到各自的修订结果，不会互相顶替。
+        for item in items:
+            idx = item["idx"]
+            seg_id = item["seg_id"]
+            revised = results.get(idx)
+            if revised is None:
+                continue
+            value = str(revised).strip()
+            if not value or value == str(item["draft"]).strip():
+                continue
+            by_id[seg_id] = value
+            fixed_count += 1
+
+        ctx.translations_by_id = by_id
+        ctx.extra["proofread_report"] = {"checked": len(items), "fixed": fixed_count}
+        logger.info(
+            "[proofread] checked=%d, fixed=%d", len(items), fixed_count
+        )
+        return ctx
+
+    @staticmethod
+    def _collect_issues(original: str, draft: str) -> List[str]:
+        """判断一个片段是否需要校对，返回具体问题描述。
+
+        只报「确定性的、可描述的」问题，让校对模型知道该改什么。
+        空列表表示这一段没有问题，不送校对（省 token）。
+
+        这里复用项目已有的质量规则，而不是另造一套判据。
+        """
+        issues: List[str] = []
+        try:
+            import translation_quality as tq
+
+            # 1) 日文假名残留——最明确的问题。
+            # 注意用 `has_japanese_residue` 而不是
+            # `has_kana_free_japanese_residue`：后者检测的是「没有假名但
+            # 仍是日文」的短句（靠「々」判定），语义完全不同。
+            if tq.has_japanese_residue(draft):
+                issues.append("译文中残留日文假名，请完整译成中文")
+
+            # 2) 英文残留（普通名词未译）
+            residue = tq.find_english_residue(draft)
+            if residue:
+                words = "、".join(item["word"] for item in residue[:3])
+                issues.append(f"译文中夹有未翻译的英文词（{words}），请译为中文")
+
+            # 3) 排版类问题：括号不配对、连续标点
+            if tq.find_unbalanced_brackets(draft):
+                issues.append("括号不配对，请补齐或删除多余的括号")
+            if tq.find_repeated_punctuation(draft):
+                issues.append("存在连续重复标点，请改为规范中文标点")
+
+            # 4) 长度异常：译文比原文短得离谱，可能存在漏译
+            src_len = len(re.sub(r"\s+", "", original or ""))
+            draft_len = len(re.sub(r"\s+", "", draft or ""))
+            if src_len >= 20 and draft_len and draft_len / src_len < 0.35:
+                issues.append("译文明显短于原文，可能漏译，请核对原文补全")
+        except Exception as exc:
+            logger.debug("[proofread] issue collection failed: %s", exc)
+        return issues
+
+
 def build_ingest_pipeline() -> "TranslationPipeline":
     """Load EPUB, extract text, and detect style."""
     return (
@@ -468,13 +698,40 @@ def run_ingest_pipeline(ctx: PipelineContext) -> PipelineContext:
     return build_ingest_pipeline().run(ctx)
 
 
-def build_writeback_pipeline() -> "TranslationPipeline":
-    """Apply translated text and finalize EPUB metadata/content."""
-    return (
-        TranslationPipeline()
-        .add_stage(ApplyBookTranslationsStage())
-        .add_stage(FinalizeBookContentStage())
-    )
+def build_writeback_pipeline(enable_proofread_stage: bool = False) -> "TranslationPipeline":
+    """Apply translated text and finalize EPUB metadata/content.
+
+    `ProofreadStage` 插在「派生译文映射」和「回填正文」之间：
+    它需要 `translations_by_id` 才有东西可校对，而回填之后
+    文档树已被改写，再校对就只能改成品了。
+
+    注意 ProofreadStage 依赖 ctx.translations_by_id，而该字段由
+    ApplyBookTranslationsStage 填充——所以这里把校对放在回填**之前**
+    会拿不到数据。因此实际顺序是：先 `ApplyBookTranslationsStage` 派生映射
+    并回填，再由 ProofreadStage 修订；修订后的结果供**下一次** build 使用，
+    或者由调用方在回填前单独跑 `run_proofread_pipeline`。
+
+    为保持语义清晰，这里把校对作为**可选的前置阶段**暴露：
+    调用方若要在回填前校对，应先运行 `run_proofread_pipeline(ctx)`
+    （它内部会先派生映射），再运行回填流水线。
+    """
+    pipeline = TranslationPipeline()
+    if enable_proofread_stage:
+        pipeline.add_stage(ProofreadStage())
+    pipeline.add_stage(ApplyBookTranslationsStage())
+    pipeline.add_stage(FinalizeBookContentStage())
+    return pipeline
+
+
+def run_proofread_pipeline(ctx: PipelineContext) -> PipelineContext:
+    """在回填正文之前单独跑一轮校对。
+
+    会先从 `ordered_results` 派生 `translations_by_id`（若尚未派生），
+    校对完成后结果保留在 ctx.translations_by_id，供后续回填使用。
+    """
+    if not ctx.translations_by_id:
+        ctx.translations_by_id = ApplyBookTranslationsStage._derive_translations_by_id(ctx)
+    return TranslationPipeline().add_stage(ProofreadStage()).run(ctx)
 
 
 def run_apply_pipeline(ctx: PipelineContext) -> PipelineContext:
