@@ -324,6 +324,27 @@ Page {
                         }
 
                         CheckBox {
+                            id: proofreadStageCheckBox
+                            text: "全书统一校对（译完后用全书视角再校一遍，会增加 API 调用）"
+                            checked: cfg ? cfg.enableProofreadStage : false
+                            enabled: cfg ? cfg.enableProofread : false
+                            onCheckedChanged: {
+                                if (cfg) {
+                                    cfg.enableProofreadStage = checked
+                                }
+                            }
+
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 400
+                            ToolTip.text: cfg && cfg.enableProofread
+                                ? "「启用译后校对」只在翻译过程中检查当前批次；"
+                                  + "本项在此基础上，等全书译完后再统一复核一轮，"
+                                  + "能发现跨章节的人名、术语译法漂移。"
+                                  + "只对检测出问题的片段发起请求，正常片段不产生调用。"
+                                : "需要先启用译后校对。"
+                        }
+
+                        CheckBox {
                             id: polishCheckBox
                             text: "启用译后润色（在校对基础上消除翻译腔，会增加 API 调用）"
                             checked: cfg ? cfg.enablePolish : false

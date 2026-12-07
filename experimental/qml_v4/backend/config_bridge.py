@@ -387,7 +387,7 @@ MODEL_PROMPT_PRESET_BY_KEY = {item["key"]: item for item in MODEL_PROMPT_PRESETS
 PRESET_CONFIG_KEYS = {
     "provider", "api_url", "model",
     "max_workers", "batch_size", "max_batch_length", "max_text_size_for_batch", "api_timeout",
-    "direction", "enable_thinking", "enable_proofread", "enable_polish", "proofread_genre", "proofread_tone",
+    "direction", "enable_thinking", "enable_proofread", "enable_proofread_stage", "enable_polish", "proofread_genre", "proofread_tone",
     "proofread_provider", "proofread_api_url", "proofread_model",
     "prompt_extra_instruction", "enable_prompt_examples",
     "enable_layered_glossary", "use_global_glossary", "use_genre_glossary", "use_series_glossary", "use_book_glossary",
@@ -412,7 +412,7 @@ _CONFIG_KEYS = [
     "pre_extract_glossary", "series_glossary_name", "book_glossary_name", "selected_glossary_profile_ids",
     "glossary_extraction_mode",
     "max_workers", "batch_size", "max_batch_length", "max_text_size_for_batch", "api_timeout",
-    "direction", "enable_thinking", "enable_proofread", "enable_polish", "proofread_genre", "proofread_tone",
+    "direction", "enable_thinking", "enable_proofread", "enable_proofread_stage", "enable_polish", "proofread_genre", "proofread_tone",
     "proofread_provider", "proofread_api_key", "proofread_api_url", "proofread_model",
     "allow_text_cache_reuse", "prompt_extra_instruction", "enable_prompt_examples", "theme",
     "enable_notice_page", "notice_page_text", "notice_page_extra_note", "notice_page_show_original_title",
@@ -647,6 +647,7 @@ class ConfigBridge(QObject):
     _directionChanged = Signal()
     _enableThinkingChanged = Signal()
     _enableProofreadChanged = Signal()
+    _enableProofreadStageChanged = Signal()
     _enablePolishChanged = Signal()
     _proofreadGenreChanged = Signal()
     _proofreadToneChanged = Signal()
@@ -711,6 +712,7 @@ class ConfigBridge(QObject):
         self._direction = "zh"
         self._enable_thinking = False
         self._enable_proofread = True
+        self._enable_proofread_stage = False
         self._enable_polish = False
         self._proofread_genre = "auto"
         self._proofread_tone = "auto"
@@ -941,6 +943,7 @@ class ConfigBridge(QObject):
             "max_text_size_for_batch": self._maxTextSizeForBatchChanged,
             "api_timeout": self._apiTimeoutChanged,
             "enable_proofread": self._enableProofreadChanged,
+            "enable_proofread_stage": self._enableProofreadStageChanged,
             "enable_polish": self._enablePolishChanged,
             "proofread_genre": self._proofreadGenreChanged,
             "proofread_tone": self._proofreadToneChanged,
@@ -1734,6 +1737,13 @@ class ConfigBridge(QObject):
     def enableProofread(self, val: bool):
         if val != self._enable_proofread:
             self._enable_proofread = val; self._emit_changed(self._enableProofreadChanged)
+
+    @Property(bool, notify=_enableProofreadStageChanged)
+    def enableProofreadStage(self) -> bool: return self._enable_proofread_stage
+    @enableProofreadStage.setter
+    def enableProofreadStage(self, val: bool):
+        if val != self._enable_proofread_stage:
+            self._enable_proofread_stage = val; self._emit_changed(self._enableProofreadStageChanged)
 
     @Property(bool, notify=_enablePolishChanged)
     def enablePolish(self) -> bool: return self._enable_polish

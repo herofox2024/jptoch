@@ -153,6 +153,9 @@ class BatchRunContext:
         "effective_batch_size",
         "context_sequence",
         "use_context_window",
+        # 与 texts 平行的片段 ID 列表；用于区分重复段落的缓存条目。
+        # 为空时行为与旧版一致（只按原文哈希缓存）。
+        "segment_ids",
         "uncached_unique",
         "pending_tasks",
         "pending_counts",
@@ -3187,11 +3190,30 @@ class JaZhTranslator:
         text: str,
         prev_text: Optional[str] = None,
         next_text: Optional[str] = None,
+        segment_scope: str = "",
     ) -> str:
-        """Use a context-aware model cache key for short fragments, preserving normal keys for longer text."""
+        """构造缓存键；短对话用上下文感知键，长文本用普通内容键。
+
+        `segment_scope`（通常传入片段 ID）用于区分「同一段原文在书中
+        不同位置」的情况。
+
+        真实缺陷：书里出现重复段落时（「そうか」「……」、重复对白、
+        分节符），旧键只由「原文哈希」决定，两处共用同一个缓存条目——
+        第一次的译文被第二次直接复用，语境不同也照搬。
+
+        只在调用方明确提供 scope 时才加进键里，因此：
+        * 不传 scope 的旧调用行为完全不变（已有缓存、跨书复用不受影响）；
+        * 传了 scope 的重复段落各占一条，互不覆盖。
+        """
         text = (text or "").strip()
         if not self._is_context_cache_text(text) or not (prev_text or next_text):
-            return self._cache_key(text)
+            return tc_model_cache_key(
+                self.provider,
+                self.model,
+                text,
+                self.glossary_fingerprint,
+                segment_scope,
+            )
         return tc_context_cache_key(
             self.provider,
             self.model,
@@ -3200,6 +3222,7 @@ class JaZhTranslator:
             next_text,
             self.CONTEXT_PREVIEW_LEN,
             self.glossary_fingerprint,
+            segment_scope,
         )
 
     @property
@@ -5410,6 +5433,7 @@ JSON 顶层字段：
         proofread_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         batch_size: Optional[int] = None,
         context_texts: Optional[List[str]] = None,
+        segment_ids: Optional[List[str]] = None,
     ) -> Dict[str, str]:
         """并发批量翻译多个文本。
 
@@ -5429,6 +5453,7 @@ JSON 顶层字段：
             texts,
             batch_size=batch_size,
             context_texts=context_texts,
+            segment_ids=segment_ids,
         )
         ctx.progress_callback = progress_callback
         ctx.item_callback = item_callback
@@ -5461,6 +5486,7 @@ JSON 顶层字段：
         *,
         batch_size: Optional[int] = None,
         context_texts: Optional[List[str]] = None,
+        segment_ids: Optional[List[str]] = None,
     ) -> "BatchRunContext":
         """解析本次批量翻译的运行参数，返回初始状态。"""
         total = len(texts)
@@ -5526,6 +5552,13 @@ JSON 顶层字段：
         if len(context_sequence) < total:
             context_sequence = list(texts)
         ctx.context_sequence = context_sequence
+        # 片段 ID 与 texts 平行；长度不匹配或未提供时置空，
+        # 此时缓存键退化为纯内容键（与旧版行为一致）。
+        ctx.segment_ids = (
+            list(segment_ids)
+            if segment_ids and len(segment_ids) == total
+            else []
+        )
         ctx.use_context_window = self._provider_uses_context_window_for_task(total)
         if self._provider_uses_context_window() and not ctx.use_context_window:
             logger.info(
@@ -5546,9 +5579,20 @@ JSON 顶层字段：
         return prev_text, next_text
 
     def _task_key_for(self, ctx: "BatchRunContext", text: str, idx: int) -> str:
-        """按上下文生成缓存键，短句会因前后文不同而分开缓存。"""
+        """按上下文生成缓存键，短句会因前后文不同而分开缓存。
+
+        若本次运行提供了片段 ID，则把该片段的 ID 作为缓存作用域传下去，
+        让书内重复出现的相同文本各占一个缓存条目。
+
+        为什么必须这样做：书里常有「そうか」「……」、重复对白、分节符，
+        它们原文完全相同。没有作用域时，两处会命中同一个缓存条目——
+        第一处译成什么，第二处就照搬什么，即便语境要求不同译法。
+        """
         prev_text, next_text = self._context_for_index(ctx, idx)
-        return self._cache_key_for_context(text, prev_text, next_text)
+        scope = ""
+        if ctx.segment_ids and 0 <= idx < len(ctx.segment_ids):
+            scope = str(ctx.segment_ids[idx] or "")
+        return self._cache_key_for_context(text, prev_text, next_text, scope)
 
     def _context_for_task(
         self, ctx: "BatchRunContext", task_key: str

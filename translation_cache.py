@@ -28,11 +28,31 @@ def model_cache_key(
     model: str,
     text: str,
     glossary_fingerprint: str = "",
+    segment_scope: str = "",
 ) -> str:
+    """构造模型作用域的缓存键。
+
+    `segment_scope` 用于区分「同一段原文在书中不同位置」的情况。
+
+    为什么需要它（真实缺陷）：
+      原来的键只由 `provider + model + 术语表指纹 + 原文哈希` 组成。
+      当书里出现重复段落（「そうか」「……」、重复的对白、分节符）时，
+      它们会**共用同一个缓存条目**：
+        - 第一次翻译的结果被第二次直接复用；
+        - 若两处语境不同、正确译法也不同，后一处就永远拿到前一处的结果。
+
+    传什么、不传什么：
+      * 传 `segment_scope` 时（通常就是片段 ID），重复段落各占一个条目；
+      * 不传时行为与旧版完全一致，保证已有缓存和跨书复用不受影响。
+
+    注意 scope **不含原文内容**：同一段原文 + 同一 scope 依然确定，
+    所以断点续跑、重复运行仍能命中缓存。
+    """
     provider_model = f"{provider}:{model}".lower()
     digest = text_cache_key(text)
     suffix = f":g{glossary_fingerprint}" if glossary_fingerprint else ""
-    return f"v2:{provider_model}{suffix}:{digest}"
+    scope_suffix = f":s{segment_scope}" if segment_scope else ""
+    return f"v2:{provider_model}{suffix}{scope_suffix}:{digest}"
 
 
 def context_cache_key(
@@ -43,7 +63,14 @@ def context_cache_key(
     next_text: Optional[str],
     preview_len: int,
     glossary_fingerprint: str = "",
+    segment_scope: str = "",
 ) -> str:
+    """构造上下文感知的缓存键（短对话用）。
+
+    `segment_scope` 的作用同 `model_cache_key`：让同文不同位置的片段
+    各自独立缓存。上下文键本身已经包含了前后文，通常足够区分；
+    但在整章重复（如分节符号连续出现）时仍会撞号，因此同样支持 scope。
+    """
     text_value = (text or "").strip()
     provider_model = f"{provider}:{model}".lower()
     text_digest = text_cache_key(text_value)
@@ -53,7 +80,8 @@ def context_cache_key(
         f"{prev_preview}\n<<<TEXT>>>\n{text_value}\n<<<NEXT>>>\n{next_preview}".encode("utf-8")
     ).hexdigest()
     suffix = f":g{glossary_fingerprint}" if glossary_fingerprint else ""
-    return f"v3ctx:{provider_model}{suffix}:{context_digest}:{text_digest}"
+    scope_suffix = f":s{segment_scope}" if segment_scope else ""
+    return f"v3ctx:{provider_model}{suffix}{scope_suffix}:{context_digest}:{text_digest}"
 
 
 def parse_model_cache_key(key: str) -> Tuple[str, Optional[str], Optional[str]]:

@@ -356,6 +356,9 @@ class BatchTranslateStage(PipelineStage):
             item_callback=ctx.item_callback,
             proofread_callback=ctx.proofread_callback,
             context_texts=ctx.texts,
+            # 传片段 ID 作为缓存作用域：书内重复段落各占一个缓存条目，
+            # 不会因为原文相同而互相复用译文。
+            segment_ids=list(getattr(ctx.text_plan, "segment_ids", None) or []) or None,
         )
         ordered = getattr(ctx.translator, "last_ordered_results", [])
         if isinstance(ordered, list) and len(ordered) == len(ctx.texts):
@@ -743,7 +746,14 @@ def run_finalize_pipeline(ctx: PipelineContext) -> PipelineContext:
 
 
 def run_writeback_pipeline(ctx: PipelineContext) -> PipelineContext:
-    return build_writeback_pipeline().run(ctx)
+    """按配置运行写回流水线。
+
+    校对阶段是否启用由配置项 `enable_proofread_stage` 决定——
+    早先这里写死 `build_writeback_pipeline()`（默认 False），
+    导致界面上的开关传不到流水线，用户开了也不生效。
+    """
+    enabled = bool((ctx.config or {}).get("enable_proofread_stage", False))
+    return build_writeback_pipeline(enable_proofread_stage=enabled).run(ctx)
 
 
 class TranslationPipeline:
