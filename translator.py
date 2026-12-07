@@ -3194,6 +3194,68 @@ class JaZhTranslator:
             return False
         return True
 
+    def _legacy_cache_key_for_context(
+        self,
+        text: str,
+        prev_text: Optional[str] = None,
+        next_text: Optional[str] = None,
+    ) -> str:
+        """构造**不带片段作用域**的缓存键（旧格式）。
+
+        用途：向后退兼容。加了 `segment_scope` 之后，同一段原文的缓存键
+        多出 `:s{片段ID}` 一段，与历史缓存（无 scope）不再相等。
+
+        真实事故：升级后重跑同一本书，2609 段只命中 1 条缓存，
+        等于把已经付费翻译过的内容全部重译了一遍——多花约 400 秒、
+        70 万 tokens。
+
+        因此查找缓存时先试新键，未命中再用本方法构造的旧键重试一次：
+        * 旧缓存能命中 → 复用，不重复付费；
+        * 新键写入后，后续运行优先走新键。
+        """
+        text = (text or "").strip()
+        if not self._is_context_cache_text(text) or not (prev_text or next_text):
+            return tc_model_cache_key(
+                self.provider,
+                self.model,
+                text,
+                self.glossary_fingerprint,
+            )
+        return tc_context_cache_key(
+            self.provider,
+            self.model,
+            text,
+            prev_text,
+            next_text,
+            self.CONTEXT_PREVIEW_LEN,
+            self.glossary_fingerprint,
+        )
+
+    def _cache_lookup_with_legacy(
+        self, cache_key: str, text: str, prev_text=None, next_text=None
+    ) -> Optional[str]:
+        """先按传入的键查缓存，未命中时退回旧格式键再查一次。
+
+        返回命中的译文（未命中返回 None）。命中旧键时会把结果**迁移**到
+        新键下，这样下次运行直接走新键，不再走降级路径。
+        """
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        legacy_key = self._legacy_cache_key_for_context(text, prev_text, next_text)
+        if legacy_key == cache_key:
+            return None
+        cached = self.cache.get(legacy_key)
+        if cached is None:
+            return None
+
+        # 迁移到新键：旧键保留原样，避免影响仍在使用旧格式的其他调用方。
+        self.cache[cache_key] = cached
+        self._cache_dirty = True
+        logger.debug("缓存键降级命中并迁移: %s → %s", legacy_key[:60], cache_key[:60])
+        return cached
+
     def _cache_key_for_context(
         self,
         text: str,
@@ -5782,10 +5844,13 @@ JSON 顶层字段：
                     continue
 
                 # ② 模型缓存查找
-                if cache_key in self.cache:
-                    cached_translation = self._postprocess_translation(
-                        text, self.cache[cache_key]
-                    )
+                # 用降级查找：加了片段作用域后键格式变了，
+                # 旧缓存（无 scope）依然要能命中，否则升级即等于全部重译。
+                _hit = self._cache_lookup_with_legacy(
+                    cache_key, text, *self._context_for_index(ctx, idx)
+                )
+                if _hit is not None:
+                    cached_translation = self._postprocess_translation(text, _hit)
                     if not self._is_incomplete_translation(text, cached_translation):
                         if self.cache.get(cache_key) != cached_translation:
                             self.cache[cache_key] = cached_translation

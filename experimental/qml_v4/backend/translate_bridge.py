@@ -493,6 +493,67 @@ def _unify_terms_before_save(ctx, translator) -> dict:
     return payload
 
 
+def _run_proofread_stage_if_enabled(ctx) -> object:
+    """按配置执行全书统一校对，并把修订写回译文映射。
+
+    为什么需要这个包装：
+
+    校对本应是流水线里的 `ProofreadStage`，但 bridge 实际调用的是
+    `run_apply_pipeline` / `run_finalize_pipeline`（各自只含一个阶段），
+    而不是能带校对阶段的 `run_writeback_pipeline`。于是开关、配置、
+    阶段实现全都存在，**唯独没有调用点**——用户勾了也不生效。
+
+    这里显式接入，并处理一个关键顺序问题：
+    校对要在**回填正文之前**拿到译文集合，因此先派生
+    `translations_by_id`，校对后把这个映射交给
+    `ApplyBookTranslationsStage` 按 ID 回填。
+
+    返回 ctx（无论是否执行校对），任何异常都只记录、不阻断翻译。
+    """
+    try:
+        if not bool((ctx.config or {}).get("enable_proofread_stage", False)):
+            logger.debug("[proofread] 全书统一校对未启用，跳过")
+            return ctx
+
+        from .pipeline import ApplyBookTranslationsStage, run_proofread_pipeline
+
+        # 派生「片段 ID → 译文」映射。校对与回填都依赖它，
+        # 早先回填时靠「原文文本/位置索引」，重复段落会互相顶替。
+        if not ctx.translations_by_id:
+            ctx.translations_by_id = ApplyBookTranslationsStage._derive_translations_by_id(ctx)
+
+        before = dict(ctx.translations_by_id or {})
+        ctx = run_proofread_pipeline(ctx)
+
+        after = dict(ctx.translations_by_id or {})
+        changed = sum(1 for key, value in after.items() if before.get(key) != value)
+        report = ctx.extra.get("proofread_report") or {}
+        logger.info(
+            "[proofread] 全书统一校对完成: checked=%s, fixed=%s, 实际变更=%s",
+            report.get("checked", 0),
+            report.get("fixed", 0),
+            changed,
+        )
+
+        # 校对后的译文要重新进入回填流程：把 ordered_results 按 ID 同步，
+        # 保证后面的 ApplyBookTranslationsStage 用的是修订后的文本。
+        if changed and ctx.text_plan is not None:
+            ids = list(getattr(ctx.text_plan, "segment_ids", None) or [])
+            ordered = list(ctx.ordered_results or [])
+            for index, seg_id in enumerate(ids):
+                if index >= len(ordered):
+                    break
+                revised = after.get(seg_id)
+                if revised is None:
+                    continue
+                ordered[index] = revised
+            ctx.ordered_results = ordered
+        return ctx
+    except Exception as exc:  # 校对属质量增强，失败不该让整本书翻译作废
+        logger.warning("[proofread] 全书统一校对失败（不影响保存）: %s", exc, exc_info=True)
+        return ctx
+
+
 def _warn_duplicate_chapter_titles(ctx) -> None:
     """保存前检查章节标题是否重复，只写日志不修改内容。
 
@@ -764,6 +825,19 @@ class _TranslateWorker(QObject):
 
             ctx.results = results
             ctx.ordered_results = ordered_results
+
+            # 全书统一校对（可选，设置页「全书统一校对」开关）。
+            #
+            # 必须在回填正文**之前**执行：`ProofreadStage` 读的是
+            # `translations_by_id`，回填之后文档树已被改写，
+            # 再校对就只能改成品，无法走按 ID 写回的路径。
+            #
+            # 历史缺陷：本轮此前把校对能力放在 `run_writeback_pipeline` 里，
+            # 而 bridge 实际调用的是 `run_apply_pipeline` / `run_finalize_pipeline`，
+            # 于是开关存了配置、函数也读了配置，但**那个函数根本没人调用**——
+            # 界面上勾了「全书统一校对」也永远不会执行。
+            ctx = _run_proofread_stage_if_enabled(ctx)
+
             ctx = run_apply_pipeline(ctx)
             repair_report = ctx.repair_report
             if repair_report and repair_report.repaired_total:
@@ -1905,6 +1979,13 @@ class TranslateBridge(QObject):
             "max_batch_length": cfg.maxBatchLength, "max_text_size_for_batch": cfg.maxTextSizeForBatch,
             "api_timeout": cfg.apiTimeout, "direction": cfg.direction,
             "enable_thinking": cfg.enableThinking, "enable_proofread": cfg.enableProofread,
+            # 全书统一校对开关。
+            #
+            # 必须显式列在这里：`_make_config` 是白名单式构造，只挑它认识的键，
+            # 漏一项就等于该配置永远传不到 ctx.config。
+            # 真实故障：QML 里勾了「全书统一校对」、config.json 也存了 true，
+            # 但这里没带，`_run_proofread_stage_if_enabled` 读到 False，校对一次没跑过。
+            "enable_proofread_stage": bool(getattr(cfg, "enableProofreadStage", False)),
             "proofread_genre": cfg.proofreadGenre, "proofread_tone": cfg.proofreadTone,
             "proofread_provider": getattr(cfg, "proofreadProvider", ""),
             "proofread_api_key": getattr(cfg, "proofreadApiKey", ""),
