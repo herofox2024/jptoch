@@ -369,7 +369,7 @@ def clean_new_terms(raw_terms: List[dict]) -> List[Dict[str, Any]]:
             continue
         src = normalize_source_boundary(str(item.get("src", item.get("original", ""))).strip())
         dst = str(item.get("dst", item.get("translation", ""))).strip()
-        raw_category = item.get("category", item.get("cat", ""))
+        raw_category = item.get("category") or item.get("cat") or item.get("type") or ""
         info = str(item.get("info", "")).strip()
         source = str(item.get("source", "auto")).strip() or "auto"
         policy = normalize_policy(item.get("policy", ""))

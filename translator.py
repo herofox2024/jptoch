@@ -64,7 +64,12 @@ from translation_async_http import (
     HTTPX_AVAILABLE,
     AsyncHttpJsonExecutor as _AsyncHttpJsonExecutor,
 )
-from translation_json_parser import extract_json_object, extract_lenient_indexed_items
+from translation_json_parser import (
+    GLOSSARY_TERM_LIST_KEYS,
+    extract_glossary_terms,
+    extract_json_object,
+    extract_lenient_indexed_items,
+)
 from translation_batching import smart_batch_task_keys, smart_batch_texts, smart_split_text
 from translation_adaptive import AdaptiveRequestController
 from translation_models import (
@@ -2947,15 +2952,10 @@ class JaZhTranslator:
 
         def _parse_terms(raw_text: str) -> Tuple[Optional[dict], List[Dict[str, Any]]]:
             obj = self._extract_json_object(raw_text, prefer_new_terms=True)
-            raw_terms: List[Dict[str, Any]] = []
-            if isinstance(obj, dict):
-                candidates = obj.get("new_terms", [])
-                if isinstance(candidates, list):
-                    raw_terms = candidates
-                elif isinstance(obj.get("translations"), list):
-                    raw_terms = obj.get("translations") or []
-            elif isinstance(obj, list):
-                raw_terms = obj
+            # 用 extract_glossary_terms 统一取列表：模型实测会返回
+            # `{"type":"glossary","terms":[...]}` 而非提示词要求的 `new_terms`，
+            # 只读 `new_terms` 会让整批术语被静默丢弃。
+            raw_terms = extract_glossary_terms(obj)
             return obj if isinstance(obj, dict) else None, raw_terms
 
         for attempt in range(max_retries):
@@ -3076,7 +3076,16 @@ class JaZhTranslator:
                     raw = accumulated_raw
 
                 obj, raw_terms = _parse_terms(raw)
-                if obj is not None and isinstance(obj.get("new_terms", []), list) and not raw_terms:
+                # 判断「模型确实返回了术语容器但列表为空」时才提前返回。
+                #
+                # 旧写法 `isinstance(obj.get("new_terms", []), list)` 恒为 True
+                # （键不存在时默认值是空 list），于是任何返回都会走进这个分支。
+                # 模型实测返回的是 `terms` 而非 `new_terms`，
+                # 于是每批都被判成「术语=0」直接返回，整批结果丢失。
+                _has_term_container = isinstance(obj, dict) and any(
+                    isinstance(obj.get(key), list) for key in GLOSSARY_TERM_LIST_KEYS
+                )
+                if _has_term_container and not raw_terms:
                     logger.info("术语抽取批次完成: mode=%s, input=%s, terms=0, truncated=%s", mode, len(texts), is_truncated)
                     self._record_api_success_event()
                     return BatchJsonResult(
@@ -5099,9 +5108,9 @@ JSON 顶层字段：
                         f"缺失索引: {missing_indices}"
                     )
 
-                raw_terms = obj.get("new_terms", [])
-                if not isinstance(raw_terms, list):
-                    raw_terms = []
+                # 批量翻译的响应里也可能带术语（边译边提取）。
+                # 同样要兼容 `terms` 等键名，否则这些术语会被丢弃。
+                raw_terms = extract_glossary_terms(obj)
 
                 if valid_indices:
                     self._record_api_success_event(

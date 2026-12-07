@@ -26,6 +26,17 @@ TRANSLATION_VALUE_KEYS = (
     "revised",
 )
 
+# 术语列表在模型响应里可能出现的顶层键。
+#
+# 实测（DeepSeek，2026-12）：同一份提取提示词，模型返回的是
+#   {"type": "glossary", "terms": [...]}
+# 而不是提示词里要求的 `new_terms`。代码只读 `new_terms` 时整批结果被丢弃，
+# 表现为「提取跑完了但一条术语都没入库」。
+#
+# 因此这里做宽松兼容：三种写法都认。新增键必须同时加到
+# `is_batch_container` 里，否则会被当成非批次对象提前返回。
+GLOSSARY_TERM_LIST_KEYS = ("new_terms", "terms", "glossary_terms")
+
 
 def _looks_like_translation_list(value: Any) -> bool:
     if not isinstance(value, list) or not value:
@@ -68,7 +79,13 @@ def extract_json_object(raw: str, prefer_new_terms: bool = False) -> Optional[di
         return None
 
     def is_batch_container(value: Optional[dict]) -> bool:
-        return isinstance(value, dict) and any(key in value for key in ("translations", "items", "new_terms"))
+        # `GLOSSARY_TERM_LIST_KEYS` 里的每个键都必须在这里出现：
+        # 漏掉的键会让含该键的响应在 `parse_candidate` 里被判成非批次对象，
+        # 走到 fallback 分支后仍然返回 None，最终整批术语丢失。
+        return isinstance(value, dict) and any(
+            key in value
+            for key in ("translations", "items", *GLOSSARY_TERM_LIST_KEYS)
+        )
 
     def parse_candidate(candidate: str) -> Optional[dict]:
         candidate = (candidate or "").strip()
@@ -184,3 +201,28 @@ def extract_lenient_indexed_items(
         if value is not None:
             items.append({"idx": idx, "zh": value})
     return items
+
+
+def extract_glossary_terms(obj: Any) -> List[Dict[str, Any]]:
+    """从解析后的 JSON 对象里取出术语列表，兼容多种顶层键名。
+
+    实测（DeepSeek，2026-12）：同一份提取提示词要求返回 `new_terms`，
+    模型实际返回的是 `{"type": "glossary", "terms": [...]}`。
+    调用方若只读 `new_terms`，整批结果会被静默丢弃——
+    表现为「提取日志显示成功，但一条术语都没入库」。
+
+    也兼容直接返回数组（模型有时省略外层对象）。
+    """
+    if isinstance(obj, list):
+        return [item for item in obj if isinstance(item, dict)]
+    if not isinstance(obj, dict):
+        return []
+    for key in GLOSSARY_TERM_LIST_KEYS:
+        value = obj.get(key)
+        if isinstance(value, list) and value:
+            return [item for item in value if isinstance(item, dict)]
+    # 模型偶尔把术语塞在 translations 里（字段复用）
+    value = obj.get("translations")
+    if isinstance(value, list) and value:
+        return [item for item in value if isinstance(item, dict)]
+    return []
