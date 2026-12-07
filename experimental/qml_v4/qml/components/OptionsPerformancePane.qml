@@ -11,6 +11,9 @@ SettingsPane {
     property var cfg: null
     property string activePreset: "custom"
     property bool applyingPreset: false
+    // 预设提示文案由父页面决定（预设说明在页面层更集中），
+    // 组件只负责显示。这样父页面不必访问本文件内部的 id。
+    property string hintText: "点击上方预设应用推荐参数"
 
     signal markCustomRequested()
     signal presetApplyRequested(string presetKey)
@@ -188,7 +191,7 @@ SettingsPane {
 
             Label {
                 id: presetHint
-                text: "点击上方预设应用推荐参数"
+                text: root.hintText
                 font.pixelSize: AppStyle.fontSmall
                 color: AppPalette.mutedText
                 wrapMode: Text.WordWrap

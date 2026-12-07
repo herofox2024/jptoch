@@ -16,6 +16,16 @@ Page {
 
     property string activePreset: "custom"
     property bool applyingPreset: false
+    // 性能预设的说明文案。由本页的 applyPreset / markCustom 更新，
+    // 传给 OptionsPerformancePane 显示。
+    //
+    // 历史 bug：这两个函数原先直接写 `presetHint.text = …`，
+    // 但 presetHint 是 OptionsPerformancePane.qml 内部 Label 的 id，
+    // QML 的 id 只在所属文件内可见，跨文件引用会抛
+    //   ReferenceError: presetHint is not defined
+    // 且 writeValue 每改一次参数都会触发 markCustom，
+    // 所以调整任何性能参数都会在控制台刷这个错误。
+    property string presetHintText: "点击上方预设应用推荐参数"
     property var updateInfo: ({})
     property string updateStatus: updater ? ("当前版本 V" + updater.currentVersion) : "更新模块未加载"
     property int updateDownloadPercent: 0
@@ -237,6 +247,7 @@ Page {
                 cfg: page.cfg
                 activePreset: page.activePreset
                 applyingPreset: page.applyingPreset
+                hintText: page.presetHintText
                 onMarkCustomRequested: page.markCustom()
                 onPresetApplyRequested: function(presetKey) { page.applyPreset(presetKey) }
             }
@@ -906,12 +917,12 @@ Page {
             "hymt2_local": "Hy-MT2 CPU：并发1、批量1、超时300，优先保证稳定保存",
             "hymt2_gpu": "Hy-MT2 GPU：并发4、批量4、超时300，RTX 2070 8GB 推荐起点"
         }
-        presetHint.text = labels[key] || ("已应用: " + key)
+        page.presetHintText = labels[key] || ("已应用: " + key)
     }
 
     function markCustom() {
         page.activePreset = "custom"
-        presetHint.text = "参数已手动修改，当前为自定义性能参数"
+        page.presetHintText = "参数已手动修改，当前为自定义性能参数"
     }
 
     function formatBytes(value) {
