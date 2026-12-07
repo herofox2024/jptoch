@@ -146,6 +146,8 @@ class _Mini:
     _classical_poetry_preservation_rule = staticmethod(
         JaZhTranslator._classical_poetry_preservation_rule
     )
+    _narrative_voice_rule = staticmethod(JaZhTranslator._narrative_voice_rule)
+    _spoiler_protection_rule = staticmethod(JaZhTranslator._spoiler_protection_rule)
 
 
 def test_gender_rule_present_in_translation_stage():
