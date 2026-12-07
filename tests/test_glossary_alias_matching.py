@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from glossary_store import (
+    derive_alias_translation,
     rebuild_glossary_index,
     resolve_safe_aliases,
     select_glossary_entries,
@@ -51,25 +52,33 @@ def _family_snapshot():
 # --- 歧义过滤 -------------------------------------------------------------
 
 
+def _alias_names(safe_map, name):
+    """从 resolve_safe_aliases 的结果里取出别名原文列表。
+
+    返回结构是 {主条目: [(别名, 别名译文), ...]}。
+    """
+    return [alias for alias, _dst in safe_map.get(name, [])]
+
+
 def test_shared_surname_is_dropped():
     """同姓多人的姓氏别名必须被丢弃。"""
     safe = resolve_safe_aliases(_family_snapshot()["Person"])
     for name in ("岩崎羽衣", "岩崎一太郎", "岩崎亜衣"):
-        assert "岩崎" not in safe.get(name, []), f"{name} 仍保留有歧义的姓氏「岩崎」"
+        assert "岩崎" not in _alias_names(safe, name), f"{name} 仍保留有歧义的姓氏「岩崎」"
 
 
 def test_unique_surname_is_kept():
     """书中唯一的姓氏不会串人物，应保留。"""
     safe = resolve_safe_aliases(_family_snapshot()["Person"])
-    assert "伊藤" in safe.get("伊藤真里", [])
+    assert "伊藤" in _alias_names(safe, "伊藤真里")
 
 
 def test_given_name_aliases_are_kept():
     """名字部分只归属一个人，必须保留。"""
     safe = resolve_safe_aliases(_family_snapshot()["Person"])
-    assert "羽衣" in safe.get("岩崎羽衣", [])
-    assert "亜衣" in safe.get("岩崎亜衣", [])
-    assert "一太郎" in safe.get("岩崎一太郎", [])
+    assert "羽衣" in _alias_names(safe, "岩崎羽衣")
+    assert "亜衣" in _alias_names(safe, "岩崎亜衣")
+    assert "一太郎" in _alias_names(safe, "岩崎一太郎")
 
 
 def test_nickname_unrelated_to_name_is_kept():
@@ -83,7 +92,7 @@ def test_nickname_unrelated_to_name_is_kept():
         {"original": "夢水清志郎", "translation": "梦水清志郎", "info": "男性", "aliases": ["教授"]}
     ]
     safe = resolve_safe_aliases(entries)
-    assert "教授" in safe.get("夢水清志郎", [])
+    assert "教授" in _alias_names(safe, "夢水清志郎")
 
 
 def test_same_alias_declared_by_two_entries_is_dropped():
@@ -93,8 +102,8 @@ def test_same_alias_declared_by_two_entries_is_dropped():
         {"original": "岩崎一太郎", "translation": "岩崎一太郎", "aliases": ["岩崎"]},
     ]
     safe = resolve_safe_aliases(entries)
-    assert "岩崎" not in safe.get("岩崎羽衣", [])
-    assert "岩崎" not in safe.get("岩崎一太郎", [])
+    assert "岩崎" not in _alias_names(safe, "岩崎羽衣")
+    assert "岩崎" not in _alias_names(safe, "岩崎一太郎")
 
 
 def test_empty_input_is_safe():
@@ -220,3 +229,117 @@ def test_fallback_prompt_has_alias_rule():
     src = (ROOT / "translator.py").read_text(encoding="utf-8")
     assert "aliases 字段" in src
     assert "同姓" in src
+
+
+# --- 别名必须用自己的译文（真实回归）------------------------------------
+#
+# 别名刚接入索引时，注入的是「别名 -> 主条目的完整译名」：
+#
+#     亜衣  -> 岩崎亚衣
+#     教授  -> 梦水清志郎
+#
+# 等于告诉模型「遇到『亜衣』就写成『岩崎亚衣』」，
+# 于是正文所有「亜衣は元気だ」都被扩写成「岩崎亚衣很有精神」。
+#
+# 称谓是人物关系的一部分：家人叫「亜衣」、外人叫「岩崎さん」，
+# 译文必须保留这种区别。
+
+
+def test_derive_alias_translation_extracts_suffix():
+    """别名在原文尾部时，应取出译名对应片段。"""
+    assert derive_alias_translation("岩崎亜衣", "岩崎亚衣", "亜衣") == "亚衣"
+
+
+def test_derive_alias_translation_extracts_prefix():
+    """别名在原文头部（姓氏）时，取出译名对应前缀。"""
+    assert derive_alias_translation("夢水清志郎", "梦水清志郎", "夢水") == "梦水"
+    assert derive_alias_translation("伊藤真里", "伊藤真里", "伊藤") == "伊藤"
+
+
+def test_derive_alias_translation_falls_back_for_nickname():
+    """绰号与本名无关，无法推导位置 → 别名译文等于自身。
+
+    「教授」在中文里照用即可，不能替换成「梦水清志郎」。
+    """
+    assert derive_alias_translation("夢水清志郎", "梦水清志郎", "教授") == "教授"
+
+
+def test_derive_alias_translation_handles_length_mismatch():
+    """原文与译名字数不同时不能按位置切，退回别名自身。
+
+    日译中字数常变（「山田太郎」→「山田」只有两字），
+    此时按位置切会切出空串或错的片段。
+
+    这里断言两个层面：
+      1. 返回值必须是别名自身；
+      2. 不能等于「强行按位置切」的结果——后者是空串，
+         如果实现漏了长度校验，这两者就会不同，从而被测试抓到。
+    """
+    src, dst, alias = "山田太郎", "山田", "太郎"
+
+    # 强行按位置切会得到什么（模拟漏掉长度校验的实现）
+    idx = src.find(alias)
+    naive = dst[idx:idx + len(alias)] if idx >= 0 else alias
+
+    got = derive_alias_translation(src, dst, alias)
+    assert got == alias, f"长度不匹配时应退回别名自身，实际 {got!r}"
+    assert got != naive, (
+        f"实现疑似漏掉长度校验：返回 {got!r} 与强行切的结果相同（{naive!r}）"
+    )
+
+
+def test_derive_alias_translation_length_mismatch_multi_cases():
+    """多个长度不匹配场景都要退回别名自身。"""
+    cases = [
+        ("佐藤健一郎", "佐藤", "健一郎"),
+        ("小林多喜二", "小林", "多喜二"),
+        ("東條", "东条英机", "東條"),
+    ]
+    for src, dst, alias in cases:
+        got = derive_alias_translation(src, dst, alias)
+        assert got == alias, f"{src}({dst}) 别名 {alias} → {got!r}，应退回别名自身"
+
+
+def test_alias_injects_own_translation_not_full_name():
+    """核心回归：正文「亜衣」注入的必须是「亜衣->亚衣」。"""
+    snapshot = {
+        "Person": [
+            {"original": "岩崎亜衣", "translation": "岩崎亚衣", "info": "女性", "aliases": ["亜衣"]},
+        ]
+    }
+    index = rebuild_glossary_index(snapshot, ["Person"])
+    selected = select_glossary_entries("亜衣は元気だ。", snapshot, ["Person"], 30, index)
+
+    assert selected, "别名未匹配"
+    assert selected[0]["original"] == "亜衣"
+    assert selected[0]["translation"] == "亚衣", (
+        f"别名译文错误：{selected[0]['translation']!r}（应为 '亚衣'，不能是全名）"
+    )
+
+
+def test_nickname_injects_itself():
+    """绰号注入的是它自己，不是本名。"""
+    snapshot = {
+        "Person": [
+            {"original": "夢水清志郎", "translation": "梦水清志郎", "info": "男性", "aliases": ["教授"]},
+        ]
+    }
+    index = rebuild_glossary_index(snapshot, ["Person"])
+    selected = select_glossary_entries("教授はどこ？", snapshot, ["Person"], 30, index)
+
+    assert selected
+    assert selected[0]["translation"] == "教授"
+
+
+def test_full_name_keeps_full_translation():
+    """全名匹配时仍用完整译名，不受别名逻辑影响。"""
+    snapshot = {
+        "Person": [
+            {"original": "岩崎亜衣", "translation": "岩崎亚衣", "info": "女性", "aliases": ["亜衣"]},
+        ]
+    }
+    index = rebuild_glossary_index(snapshot, ["Person"])
+    selected = select_glossary_entries("岩崎亜衣です。", snapshot, ["Person"], 30, index)
+
+    assert selected
+    assert selected[0]["translation"] == "岩崎亚衣"

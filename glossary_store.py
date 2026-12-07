@@ -485,8 +485,9 @@ def _iter_glossary_candidates(
                     continue
                 yield original, translation, source, policy, info
                 # 别名同样参与匹配，但只放行无歧义的（理由见 resolve_safe_aliases）。
-                for alias in safe_map.get(original, []):
-                    yield alias, translation, source, policy, info
+                # 别名用自己的译文，不能复用主条目全名，否则简称会被展开成全名。
+                for alias, alias_dst in safe_map.get(original, []):
+                    yield alias, alias_dst, source, policy, info
         return
 
     for k, v in glossary_snapshot.items():
@@ -562,6 +563,50 @@ def _select_matched_candidates(
     return selected
 
 
+def derive_alias_translation(full_src: str, full_dst: str, alias: str) -> str:
+    """推导别名自身的译文，而不是复用主条目的完整译名。
+
+    背景（真实回归）：
+
+      别名刚接入索引时，注入提示词的是「别名 -> 主条目的完整译名」：
+
+          亜衣  -> 岩崎亚衣
+          夢水  -> 梦水清志郎
+          教授  -> 梦水清志郎
+
+      这等于告诉模型「遇到『亜衣』就写成『岩崎亚衣』」，
+      于是正文所有「亜衣は元気だ」都被扩写成「岩崎亚衣很有精神」——
+      简称被强行展开成全名，读起来非常别扭，而且改变了原文的称呼习惯。
+
+      称谓是人物关系的一部分：家人叫「亜衣」、外人叫「岩崎さん」，
+      译文必须保留这种区别。
+
+    推导规则：
+
+      * 别名是原文的子串，且原文与译名字数相同 → 取译名对应位置的片段
+        （`岩崎亜衣` → `岩崎亚衣`，别名 `亜衣` 在位置 2 → `亚衣`）
+      * 否则（阈值如绰号「教授」）→ 别名译文就是别名自身
+        （中文里「教授」这个词照用即可）
+
+    返回别名的译文。
+    """
+    full_src = str(full_src or "").strip()
+    full_dst = str(full_dst or "").strip()
+    alias = str(alias or "").strip()
+    if not full_src or not full_dst or not alias:
+        return alias
+
+    index = full_src.find(alias)
+    # 只有「原文与译名字数一致」时位置才能一一对应。
+    # 日译中字数常变（教授→きようじゆ 是原文注音，译文两字），
+    # 条件不满足就退差别名自身，避免切出半个词。
+    if index >= 0 and len(full_src) == len(full_dst):
+        derived = full_dst[index:index + len(alias)]
+        if derived.strip():
+            return derived
+    return alias
+
+
 def resolve_safe_aliases(
     entries: List[Dict[str, Any]],
 ) -> Dict[str, List[str]]:
@@ -609,15 +654,16 @@ def resolve_safe_aliases(
                 continue
             declared_by.setdefault(alias, []).append(original)
 
-    result: Dict[str, List[str]] = {}
+    result: Dict[str, List[Tuple[str, str]]] = {}
     for entry in entries:
         if not isinstance(entry, dict):
             continue
         original = str(entry.get("original", entry.get("src", ""))).strip()
+        translation = str(entry.get("translation", entry.get("dst", ""))).strip()
         if not original:
             continue
 
-        safe: List[str] = []
+        safe: List[Tuple[str, str]] = []
         for alias in _entry_aliases(entry):
             alias = str(alias or "").strip()
             if not alias or alias == original:
@@ -631,8 +677,12 @@ def resolve_safe_aliases(
                     owners[:4],
                 )
                 continue
-            if alias not in safe:
-                safe.append(alias)
+            # 别名带自己的译文，不能复用主条目的完整译名——
+            # 否则「亜衣」会变成「岩崎亚衣」，正文里的简称全被展开成全名。
+            alias_dst = derive_alias_translation(original, translation, alias)
+            entry_pair = (alias, alias_dst)
+            if entry_pair not in safe:
+                safe.append(entry_pair)
         if safe:
             result[original] = safe
 
@@ -656,7 +706,7 @@ def rebuild_glossary_index(glossary: Dict[str, Any], categories: Optional[List[s
         seen_original.add(original)
         index.setdefault(original[0], []).append((original, translation, source, policy, info))
 
-    def _add_with_aliases(entry: Dict[str, Any], safe_aliases: List[str]) -> None:
+    def _add_with_aliases(entry: Dict[str, Any], safe_aliases: List[Tuple[str, str]]) -> None:
         """登记主条目及其**已确认为安全**的别名。
 
         为什么别名也要进索引：
@@ -684,8 +734,8 @@ def rebuild_glossary_index(glossary: Dict[str, Any], categories: Optional[List[s
         # 主条目先登记，保证它自己优先于别名
         _add(original, translation, source, policy, info)
 
-        for alias in safe_aliases:
-            _add(alias, translation, source, policy, info)
+        for alias, alias_dst in safe_aliases:
+            _add(alias, alias_dst, source, policy, info)
 
     if is_categorized:
         for category in categories:
