@@ -92,14 +92,22 @@ def test_marked_block_passes_residue_check():
     assert not tq.has_blocking_japanese_residue(marked)
 
 
-def test_unmarked_block_would_be_blocked():
-    """未标记时必须被拦住——证明标记确实是放行的关键。"""
-    assert tq.has_blocking_japanese_residue(BLOCK)
+def test_unmarked_block_passes_via_structure():
+    """未标记的双语块也要放行——按「原文 + 译文」结构识别。
+
+    早期只靠 ``[[ja:…]]`` 标记放行，但写回文档时标记会被还原成纯文本，
+    保存前的扫描读的是还原之后的文档树，标记已经不存在。
+    因此 `is_bilingual_verse_block` 必须独立于标记工作。
+
+    实测《歌人侦探定家·贰》第九章即因这条缺失导致整本书无法保存。
+    """
+    assert not tq.has_blocking_japanese_residue(BLOCK)
+    assert tq.is_bilingual_verse_block(BLOCK)
 
 
 def test_real_leak_still_blocked():
     """真正的日文对白漏译仍要拦截，不能被这条规则顺带放过。"""
-    for text in ["「どういうことよ？」", "ありがとう", "そうしましょう。"]:
+    for text in ["「どういうことよ？」", "そうしましょう。", "学校へ行きます", "ありがとう"]:
         assert tq.has_blocking_japanese_residue(text), f"真漏译被放过了: {text}"
 
 

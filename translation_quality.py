@@ -485,10 +485,17 @@ BILINGUAL_VERSE_RE = re.compile(
 def is_bilingual_verse_block(text: str) -> bool:
     """判断这是否是「和歌原文 + 中文译文」的双语块。
 
-    形态（换行分隔，译文行可以带「译文：」前缀，也可以不带）：
+    支持三种实际形态（都由模型按提示词产生）：
 
-        こひしくば　たづねきてみよ　しめぢがはら
-        译文：若你心念我，便来寻我吧
+        ① 双行
+           こひしくば　たづねきてみよ
+           译文：若你心念我，便来寻我吧
+
+        ② 单行（原文与译文用空格分开）
+           和歌の浦に 千々の藻は 译文：和歌浦畔，万千玉藻尽揽来
+
+        ③ 带「原文：/原歌：」前缀
+           原歌：花ノ色ハ ウツリニケリナ 译文：花色已移迁
 
     为什么需要这个判据：
 
@@ -497,38 +504,45 @@ def is_bilingual_verse_block(text: str) -> bool:
       的文档树，标记已经没了。于是期望的双语输出反而被判成 high 风险
       并阻止整本书保存——实测《歌人侦探定家·贰》9 处和歌全部卡在这里。
 
+      最初只认形态①，结果形态②被判成单行日文拦截（模型经常把原文和
+      译文写在同一行）。
+
     判据刻意保持严格，避免把真漏译放过去：
 
-      * 必须至少两行；
-      * 最后一行必须含中文（汉字）；
-      * 前面的行必须含日文假名；
-      * 最后一行**不能**是纯日文（纯日文的「译文」行说明没译）。
-
-    真正的漏译（整段都是日文、没有任何中文译文行）不会被这个判据命中。
+      * 必须有中文译文段，且译文段含汉字；
+      * 译文段不能是纯日文（照抄原文说明没译）；
+      * 原文段必须含日文假名。
     """
     value = str(text or "").strip()
     if not value:
         return False
 
-    lines = [line.strip() for line in value.splitlines() if line.strip()]
-    if len(lines) < 2:
+    # 「译文：」是模型固定输出的分隔标记。有它就把前后切开分别检查，
+    # 这样单行、双行两种排版都能覆盖。
+    parts = re.split(r"(?:译文|中文|中译)[：:]", value, maxsplit=1)
+    if len(parts) == 2:
+        original_part = re.sub(r"^(?:原文|原歌|日文)[：:]\s*", "", parts[0].strip())
+        last = parts[1].strip()
+    else:
+        # 没有分隔标记时退回按行切分（兼容旧的双行格式）
+        lines = [line.strip() for line in value.splitlines() if line.strip()]
+        if len(lines) < 2:
+            return False
+        original_part = "\n".join(lines[:-1])
+        last = lines[-1].strip()
+
+    if not last or not original_part:
         return False
 
-    # 允许译文行带「译文：」前缀
-    last = re.sub(r"^(?:译文|中文|中译)[：:]\s*", "", lines[-1]).strip()
-    if not last:
-        return False
-
-    # 译文行必须有中文汉字；纯日文不算译文
+    # 译文段必须有中文汉字；纯日文不算译文
     if not re.search(r"[\u3400-\u9fff]", last):
         return False
-    # 译文行本身若仍是整句日文（假名多、汉字少），说明没译
+    # 译文段本身若仍是整句日文（假名多、汉字少），说明没译
     last_kana = len(JAPANESE_KANA_FRAGMENT_RE.findall(last))
     if last_kana and not re.search(r"[\u3400-\u9fff]{2,}", last):
         return False
 
-    # 前面的行必须含假名（确实是被引用的日文原文）
-    original_part = "\n".join(lines[:-1])
+    # 原文段必须含假名（确实是被引用的日文原文）
     if not JAPANESE_KANA_RE.search(original_part):
         return False
 
@@ -580,6 +594,82 @@ def reveal_authorized_japanese_spans(text: str) -> str:
     return AUTHORIZED_JAPANESE_SPAN_RE.sub(lambda m: m.group("body"), text)
 
 
+def strip_quoted_japanese_citations(text: str) -> str:
+    """剥离「中文正文里用引号引用的日文片段」。
+
+    真实故障（《歌人侦探定家·贰》章五，整本书无法保存）：
+
+        第四句的‘わが立つ杣に’是取自…所咏的‘阿耨多羅 三藐三菩提の 仏たち
+        わが立つ杣に 冥加あらせたまへ’作为本歌，第五句的‘すみ染の袖’则取自
+        《古今集》中的‘あしひきの 山辺に今は すみぞめの 衣の袖は ひる時もなし’
+
+    这一段是**中文叙述**，其中的和歌引文是有意保留的原文。但既有机制处理不了：
+
+      * `strip_builtin_allowed_quoted_literals` 用 `[^\\r\\n]{1,80}?` 惰性匹配，
+        遇到嵌套引号会在**第一个内层引号**处截断，导致外层双引号把
+        「中文 + 内层日文」一起吞掉，后续几处引文落在截断区间之外，全都剥不掉；
+      * `is_short_quoted_japanese_literal` 要求整段就是一个短引号，同样不适用。
+
+    因此这里用**最内层引号**逐段解析（正则排除所有引号字符，保证匹配到最内层），
+    把含假名的引文视为有意引用并剥离。
+
+    为什么不直接按「汉字占比」放行：实测在 237 本、122 万段语料上，
+    汉字占比 ≥50% 的阻断段落有 1259/4117（30.6%），其中大量是真漏译
+    与专名未本地化。粗放放行风险太高，必须限定在「引号包裹的引用」范围内。
+    """
+    if not text:
+        return ""
+    if not ("「" in text or "『" in text or "‘" in text or "“" in text or '"' in text):
+        return text
+
+    # 引号字符集合：开闭都排除在内容之外，从而匹配到**最内层**的引号内容。
+    _OPEN = "「『“‘\"'（(【[〈《"
+    _CLOSE = "」』”’\"'）)】]〉》"
+    _NO_NEST = "「『“‘\"'（(【[〈《」』”’\"'）)】]〉》"
+
+    pattern = re.compile(
+        rf"[{re.escape(_OPEN)}]\s*"
+        rf"([^{re.escape(_NO_NEST)}\r\n]{{1,120}}?)\s*"
+        rf"[{re.escape(_CLOSE)}]"
+    )
+
+    body = str(text).strip()
+
+    # 整段就是一个引号包裹的日文（例如「どういうことよ？」「ありがとう」）——
+    # 这是典型的**未翻译对白**，必须继续按住，不能当成引用放行。
+    whole = pattern.fullmatch(body)
+    if whole is not None:
+        return text
+    first = pattern.match(body)
+    if first is not None and first.end() >= len(body) - 2:
+        return text
+
+    # 只看**引号外**的中文量，不看引文自身的汉字/假名比例。
+    #
+    # 为什么不能看引文自身：和歌短句「わが立つ杣に」（假名 4、汉字 2）与
+    # 口语对白「学校へ行きます」（汉字 3、假名 5）特征几乎重合，实测无法区分。
+    #
+    # 看整段则可靠：
+    #   「第四句的‘わが立つ杣に’是取自…所咏的‘阿耨多羅…’作为本歌」
+    #     → 引号外 40+ 汉字的中文叙述，引文是有意保留的
+    #   「我只说了一句『学校へ行きます』然后离开了」
+    #     → 引号外仅 11 汉字，主体是日文对白，属漏译
+    outside = pattern.sub("", body)
+    if len(re.findall(r"[\u3400-\u9fff]", outside)) < 20:
+        return text
+
+    def _replace(match: re.Match) -> str:
+        literal = (match.group(1) or "").strip()
+        if not literal or not JAPANESE_KANA_RE.search(literal):
+            return match.group(0)
+        return ""
+
+    return pattern.sub(_replace, text)
+
+
+    return pattern.sub(_replace, text)
+
+
 def strip_allowed_japanese_notation(text: str) -> str:
     """Ignore approved literal Japanese snippets that are not untranslated residue."""
     if not text:
@@ -588,6 +678,10 @@ def strip_allowed_japanese_notation(text: str) -> str:
     stripped = ALLOWED_LATIN_MIDDLE_DOT_RE.sub("", stripped)
     stripped = ALLOWED_JAPANESE_SHAPE_NOTATION_RE.sub("", stripped)
     stripped = strip_builtin_bilingual_poem_originals(stripped)
+    # 最内层引号解析必须排在 strip_builtin_allowed_quoted_literals 之前：
+    # 后者用惰性匹配，遇到嵌套引号会把「中文 + 内层日文」整段吞掉，
+    # 之后再想精确剥离就找不到边界了。
+    stripped = strip_quoted_japanese_citations(stripped)
     stripped = strip_builtin_allowed_quoted_literals(stripped)
     stripped = strip_builtin_allowed_reading_puzzle_rows(stripped)
     stripped = strip_builtin_allowed_reading_puzzle_runs(stripped)
@@ -697,6 +791,9 @@ def has_kana_free_japanese_residue(text: str) -> bool:
 
 def has_blocking_japanese_residue(text: str) -> bool:
     raw = text or ""
+    # 与 classify_japanese_residue 保持同一判据：双语块是有意保留的引用。
+    if is_bilingual_verse_block(raw):
+        return False
     if is_short_quoted_japanese_literal(raw):
         return False
     if has_kana_free_japanese_residue(raw):
@@ -749,6 +846,16 @@ def classify_japanese_residue(text: str) -> Dict[str, Any]:
             "blocking": False,
             "fragments": [],
             "reason": "no_japanese_residue",
+        }
+    # 和歌/俳句/字谜的双语块：原文是**有意保留**的引用，不是漏译。
+    # 必须放在所有假名判定之前，否则单行形态（原文与译文同一行）会被
+    # 判成「长假名句」直接拦下——实测《歌人侦探定家·贰》即因此无法保存。
+    if is_bilingual_verse_block(raw):
+        return {
+            "risk": "none",
+            "blocking": False,
+            "fragments": fragments,
+            "reason": "bilingual_verse_block",
         }
     if not JAPANESE_KANA_RE.search(stripped):
         # 没有假名不等于已翻译：纯汉字日文（含「々」）过去在这里被整体放行。
