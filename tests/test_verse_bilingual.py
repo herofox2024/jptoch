@@ -219,6 +219,58 @@ def test_verse_rule_mentions_waka_keywords():
         assert kw in DEFAULT_BATCH_VERSE_RULES
 
 
+def test_verse_rule_covers_common_puzzle_types():
+    """规则要列举常见的日文字谜类型。
+
+    实测教训：早期只写了「字谜」两个字，模型把计数歌、字谜操作指示
+    都当普通句子译掉了。补充具体类型后覆盖率明显提升。
+    """
+    from translator import DEFAULT_BATCH_VERSE_RULES
+
+    for kw in ("なぞなぞ", "回文", "繞口令", "数え唄", "折句", "词语接龙"):
+        assert kw in DEFAULT_BATCH_VERSE_RULES, f"缺少谜题类型: {kw}"
+
+
+def test_verse_rule_has_functional_fallback():
+    """必须有功能性兜底描述，否则列举之外的类型全会漏。
+
+    列举永远不可能穷尽；「只要被当作读法/字形/字数/发音的题目就必须双语」
+    这条总原则才是真正的判据。
+    """
+    from translator import DEFAULT_BATCH_VERSE_RULES
+
+    assert "读法" in DEFAULT_BATCH_VERSE_RULES
+    assert "字形" in DEFAULT_BATCH_VERSE_RULES
+    assert "总原则" in DEFAULT_BATCH_VERSE_RULES
+
+
+def test_verse_rule_lists_operation_signals():
+    """操作类信号词要写进去（并べ替え/読む/数える/組み合わせる）。"""
+    from translator import DEFAULT_BATCH_VERSE_RULES
+
+    for kw in ("並べ替えて", "読む", "数える", "組み合わせる"):
+        assert kw in DEFAULT_BATCH_VERSE_RULES, f"缺少操作信号: {kw}"
+
+
+def test_verse_rule_excludes_onomatopoeia():
+    """单纯拟声词不该双语——否则「咚咚咚」这类会被加一行原文。"""
+    from translator import DEFAULT_BATCH_VERSE_RULES
+
+    assert "拟声" in DEFAULT_BATCH_VERSE_RULES
+
+
+def test_yaml_prompt_covers_puzzle_types():
+    """YAML 版规则同样要覆盖，避免两份不一致。"""
+    import yaml
+
+    data = yaml.safe_load(
+        (ROOT / "dict" / "system_prompt_hq_format.yaml").read_text(encoding="utf-8")
+    )
+    rules = data["optional_verse_rules"]
+    for kw in ("なぞなぞ", "数え唄", "折句", "总原则"):
+        assert kw in rules, f"YAML 规则缺少: {kw}"
+
+
 # --- 配置开关 -----------------------------------------------------------
 
 
