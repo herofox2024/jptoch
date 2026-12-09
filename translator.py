@@ -403,11 +403,23 @@ optional_extraction_rules: |
   - 优先给高频词；每批最多返回 12 条
   - 每条术语需指定 category 字段
 
+# 和歌/俳句/字谜的双语保留规则（会替换 {{{optional_verse_rules}}} 占位符）
+# 这类文本的谜题建立在读音与字形上，译成中文后「挂词」「本歌取」等解释就失去依托。
+optional_verse_rules: |
+  和歌/俳句/字谜的处理（仅在遇到时生效）：
+  - 以读音或字形构成谜题的文本（和歌、俳句、川柳、回文、绕口令、藏头诗、
+    句切れ分析等）必须保留日文原文，并在下一行给出中文翻译，格式固定为：
+      原文：<日文原文>
+      译文：<中文译文>
+  - 普通叙述、对白、说明文字照常只输出中文，不要加「原文：」行。
+  - 「原文：」「译文：」前缀必须原样输出，这是后处理识别标记。
+
 # 完整模板（运行时组装）
 system_prompt_template: |
   {{{system_prompt_base}}}
   {{{system_prompt_output_format}}}
   {{{optional_quality_rules}}}
+  {{{optional_verse_rules}}}
   {{{optional_extraction_rules}}}
 """,
 }
@@ -518,6 +530,25 @@ DEFAULT_BATCH_QUALITY_RULES = """译文质量要求：
 - 放开语气词：日文的「よ」「ね」「さ」「な」要译成中文口语的「嘛」「呀」「呢」「吧」「啦」「啊」，不要省略成干巴巴的陈述句。「嘛」「呀」「挺」这类词是对话的生命力，不要刻意回避。
 - 昵称按本名取字，不要音译：日文人名昵称要回溯本名用字（如「タカボウ」来自「孝義」，译「孝哥」而非音译「高坊」）；昵称要让人看出是本名的亲昵化，而不是莫名其妙的外号。
 - 引号统一用中文双引号“”，不要输出日式「」『』。"""
+
+
+# 和歌 / 俳句 / 字谜的双语保留规则。
+#
+# 为什么需要：这类文本的谜题建立在读音与字形本身。
+# 实测《歌人侦探定家·贰》（百人一首推理）：和歌被整体译成中文后，
+# 正文「四句的『ふる』是『世に経る』与『長雨が降る』的挂词」这类解释
+# 完全失去依托——中文译文里已经没有「ふる」这个假名，读者无从推理。
+#
+# 输出格式固定为「原文：/译文：」两行，因为后处理要按这个前缀做确定性识别
+# （见 translation_quality.mark_bilingual_verse_spans），
+# 比靠语义猜「这是不是字谜」可靠得多。
+DEFAULT_BATCH_VERSE_RULES = """和歌/俳句/字谜的处理（仅在遇到时生效）：
+- 以读音或字形构成谜题的文本（和歌、俳句、川柳、回文、绕口令、藏头诗、
+  句切れ分析等）必须保留日文原文，并在下一行给出中文翻译，格式固定为：
+    原文：<日文原文>
+    译文：<中文译文>
+- 普通叙述、对白、说明文字照常只输出中文，不要加「原文：」行。
+- 「原文：」「译文：」前缀必须原样输出，这是后处理识别标记。"""
 
 
 PERFORMANCE_PRESETS = {
@@ -894,6 +925,8 @@ class JaZhTranslator:
         preset: Optional[str] = None,  # 已弃用，保留签名以兼容 Tk UI
         enable_thinking: bool = False,
         enable_proofread: bool = False,
+        # 和歌/俳句/字谜的双语保留：默认开启，普通小说不受影响（规则不触发）。
+        enable_verse_bilingual: bool = True,
         proofread_genre: str = "general",
         proofread_tone: str = "neutral",
         proofread_model: Optional[str] = None,  # P3-⑥: 校对专用模型
@@ -1148,6 +1181,8 @@ class JaZhTranslator:
         self.extract_glossary = bool(extract_glossary)
         self.enable_thinking = bool(enable_thinking)
         self.enable_proofread = bool(enable_proofread)
+        # 和歌/俳句/字谜的双语保留开关（控制是否把对应规则塞进提示词）
+        self.enable_verse_bilingual = bool(enable_verse_bilingual)
         # 润色档：在校对基础上额外消除翻译腔、还原语气。依赖校对 provider。
         self.enable_polish = bool(enable_polish)
         self.proofread_genre = proofread_genre if proofread_genre in GENRE_LABELS else "general"
@@ -1893,7 +1928,12 @@ class JaZhTranslator:
 
     @classmethod
     def _postprocess_translation(cls, src: str, dst: Optional[str]) -> str:
-        """Apply conservative local cleanups before residue checks and cache writes."""
+        """Apply conservative local cleanups before residue checks and cache writes.
+
+        其中一步是把和歌/俳句/字谜的双语对照块（「原文：/译文：」）
+        里的日文原文标记为授权引用，否则它会被残留检查判成未翻译日文，
+        直接阻止整本书保存——实测《歌人侦探定家·贰》5 首和歌全部触发拦截。
+        """
         return tq.postprocess_translation(src, dst)
 
     @classmethod
@@ -4240,6 +4280,21 @@ JSON 顶层字段：
             if template_quality:
                 quality_rules = resolve_template_vars(template_quality, target_lang="简体中文")
 
+        # 和歌/俳句/字谜的双语保留规则。
+        #
+        # 独立于模板解析取默认值：用户自定义模板通常没有 {{{optional_verse_rules}}}
+        # 占位符，若只依赖模板替换，这条规则会在自定义模板下静默失效。
+        # 处理方式与 quality_rules 一致——有占位符就替换，没有就追加。
+        #
+        # 关闭开关时置空：普通小说没有和歌/字谜，多一段规则只是浪费 token。
+        verse_rules = ""
+        if bool(getattr(self, "enable_verse_bilingual", True)):
+            verse_rules = DEFAULT_BATCH_VERSE_RULES
+            if self._output_format_data:
+                template_verse = self._output_format_data.get("optional_verse_rules", "")
+                if template_verse:
+                    verse_rules = resolve_template_vars(template_verse, target_lang="简体中文")
+
         # 尝试从模板加载
         if self._output_format_data:
             template = self._output_format_data.get("system_prompt_template", "")
@@ -4255,18 +4310,22 @@ JSON 顶层字段：
                     no_extract = self._output_format_data.get("system_prompt_no_extract", "")
                     optional_rules = no_extract if no_extract else '\n当未启用术语抽取时，必须返回 "new_terms": []。'
 
-                # 旧版自定义模板没有 quality 占位符，先按原样替换，再单独追加质量约束。
+                # 旧版自定义模板没有 quality / verse 占位符，先按原样替换，再单独追加。
                 has_quality_placeholder = "{{{optional_quality_rules}}}" in template
+                has_verse_placeholder = "{{{optional_verse_rules}}}" in template
                 system_prompt = resolve_template_vars(
                     template,
                     system_prompt_base=base_part or base_prompt,
                     system_prompt_output_format=format_part,
                     optional_extraction_rules=optional_rules,
                     optional_quality_rules=quality_rules,
+                    optional_verse_rules=verse_rules,
                     target_lang="简体中文"
                 )
                 if not has_quality_placeholder and quality_rules:
                     system_prompt = system_prompt.rstrip() + "\n\n" + quality_rules
+                if not has_verse_placeholder and verse_rules:
+                    system_prompt = system_prompt.rstrip() + "\n\n" + verse_rules
 
                 # 追加术语提取规则
                 if self.extract_glossary and self._extraction_prompt_data:

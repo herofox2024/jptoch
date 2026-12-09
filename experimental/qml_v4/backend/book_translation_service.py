@@ -325,10 +325,12 @@ def _clean_node_translation(
     if mode in ("single_anchor", "multi_anchor") or original in toc_title_set or is_heading:
         cleaned = clean_title(translated)
         if cleaned:
-            return cleaned
-        if looks_like_refusal(translated):
+            translated = cleaned
+        elif looks_like_refusal(translated):
             return original
-    return translated
+    # 和歌/俳句/字谜的双语块在译文里带 [[ja:…]] 授权标记（供残留检测放行），
+    # 写进成品前必须还原成纯文本，否则标记会泄漏到书里。
+    return tq.reveal_authorized_japanese_spans(translated)
 
 
 def _title_match_key(text: str) -> str:

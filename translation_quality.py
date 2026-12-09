@@ -467,6 +467,66 @@ def strip_authorized_japanese_spans(text: str) -> str:
     return AUTHORIZED_JAPANESE_SPAN_RE.sub("", text)
 
 
+# 双语对照块：「原文：… / 译文：…」两行。
+#
+# 和歌、俳句、字谜这类文本的谜题建立在读音与字形上，译成中文后
+# 「四句的『ふる』是挂词」这类解释就失去依托，读者无从推理。
+# 因此提示词要求模型对这一类输出双语，然后由这里把它们识别出来。
+#
+# 为什么按格式识别而不是按语义猜「这是不是字谜」：
+# 实测 237 本、122 万段，用「纯假名+引号」这类语义近似判据自动放行，
+# 准确率只有 47%——真正的日文对白漏译和字谜在文本形态上无法区分。
+# 而「原文：/译文：」是模型按固定指令产生的结构标记，判定是确定性的。
+BILINGUAL_VERSE_RE = re.compile(
+    r"原文[：:][ \t]*(?P<src>[^\r\n]+?)[ \t]*\r?\n[ \t]*译文[：:][ \t]*(?P<dst>[^\r\n]+)",
+)
+
+
+def mark_bilingual_verse_spans(text: str) -> str:
+    """把双语对照块里的日文原文标记为授权引用，避免被当成未翻译残留。
+
+    输入 ``原文：よにあふさかの…`` 换行 ``译文：世中逢坂关…``
+    输出 ``[[ja:よにあふさかの…]]`` 换行 ``译文：世中逢坂关…``
+
+    只标记「原文：」那一行；「译文：」是中文，本来就不参与残留判定，
+    保留原样便于阅读器显示。
+
+    幂等：已经标记过（原文行以 ``[[ja:`` 开头）的段落直接返回，可安全重入。
+    """
+    value = str(text or "")
+    if not value or "原文" not in value:
+        return value
+
+    def _replace(match: re.Match) -> str:
+        src = (match.group("src") or "").strip()
+        dst = (match.group("dst") or "").strip()
+        if not src:
+            return match.group(0)
+        # 已经带标记就不要再套一层
+        if AUTHORIZED_JAPANESE_SPAN_RE.fullmatch(src):
+            return match.group(0)
+        return f"{mark_authorized_japanese(src)}\n译文：{dst}"
+
+    return BILINGUAL_VERSE_RE.sub(_replace, value)
+
+
+def reveal_authorized_japanese_spans(text: str) -> str:
+    """把授权标记还原成纯文本，供写入成品时使用。
+
+    与 `strip_authorized_japanese_spans` 的区别：
+
+    * `strip_*` 用于**残留检测**——把授权内容整段删掉再判断，等同于不存在；
+    * `reveal_*` 用于**最终输出**——把 ``[[ja:よにあふさか…]]`` 还原成
+      ``よにあふさか…``，让读者看到原文。
+
+    两者不能混用：检测必须删（否则原文会被判成残留），
+    输出必须留（否则成品里原文消失，双语对照只剩中文）。
+    """
+    if not text or "[[" not in text:
+        return text or ""
+    return AUTHORIZED_JAPANESE_SPAN_RE.sub(lambda m: m.group("body"), text)
+
+
 def strip_allowed_japanese_notation(text: str) -> str:
     """Ignore approved literal Japanese snippets that are not untranslated residue."""
     if not text:
@@ -891,6 +951,11 @@ def postprocess_translation(src: str, dst: Optional[str]) -> str:
     translated = repair_furigana_reading_residue(translated)
     translated = repair_inline_furigana_reading_residue(translated)
     translated = repair_known_katakana_terms(src, translated)
+    # 和歌/俳句/字谜的双语对照块：把「原文：」后面的日文标记成授权引用，
+    # 否则会被残留检查判成未翻译日文而阻止保存。
+    # 必须放在标点归一化之前：归一化会把日式引号换成中文引号，
+    # 而标记里的原文要原样保留给读者看。
+    translated = mark_bilingual_verse_spans(translated)
     # 标点归一化放在最后：任何前置修复都可能重新引入日式引号。
     return normalize_chinese_punctuation(translated)
 

@@ -1162,6 +1162,7 @@ class _RetranslateFailedBlocksWorker(QObject):
                 enable_glossary=bool(cfg.get("enable_glossary", True)),
                 enable_thinking=bool(cfg.get("enable_thinking", False)),
                 enable_proofread=bool(cfg.get("enable_proofread", False)),
+                enable_verse_bilingual=bool(cfg.get("enable_verse_bilingual", True)),
                 enable_polish=bool(cfg.get("enable_polish", False)),
                 proofread_genre=cfg.get("proofread_genre", "general"),
                 proofread_tone=cfg.get("proofread_tone", "neutral"),
@@ -1979,6 +1980,10 @@ class TranslateBridge(QObject):
             "max_batch_length": cfg.maxBatchLength, "max_text_size_for_batch": cfg.maxTextSizeForBatch,
             "api_timeout": cfg.apiTimeout, "direction": cfg.direction,
             "enable_thinking": cfg.enableThinking, "enable_proofread": cfg.enableProofread,
+            # 和歌/俳句/字谜的双语保留开关。
+            # `_make_config` 是白名单式构造，漏一项就等于该配置永远传不到翻译器
+            # （「全书统一校对」就因此失效过一轮）。
+            "enable_verse_bilingual": bool(getattr(cfg, "enableVerseBilingual", True)),
             # 全书统一校对开关。
             #
             # 必须显式列在这里：`_make_config` 是白名单式构造，只挑它认识的键，

@@ -413,6 +413,7 @@ _CONFIG_KEYS = [
     "glossary_extraction_mode",
     "max_workers", "batch_size", "max_batch_length", "max_text_size_for_batch", "api_timeout",
     "direction", "enable_thinking", "enable_proofread", "enable_proofread_stage", "enable_polish", "proofread_genre", "proofread_tone",
+    "enable_verse_bilingual",
     "proofread_provider", "proofread_api_key", "proofread_api_url", "proofread_model",
     "allow_text_cache_reuse", "prompt_extra_instruction", "enable_prompt_examples", "theme",
     "enable_notice_page", "notice_page_text", "notice_page_extra_note", "notice_page_show_original_title",
@@ -648,6 +649,7 @@ class ConfigBridge(QObject):
     _enableThinkingChanged = Signal()
     _enableProofreadChanged = Signal()
     _enableProofreadStageChanged = Signal()
+    _enableVerseBilingualChanged = Signal()
     _enablePolishChanged = Signal()
     _proofreadGenreChanged = Signal()
     _proofreadToneChanged = Signal()
@@ -713,6 +715,10 @@ class ConfigBridge(QObject):
         self._enable_thinking = False
         self._enable_proofread = True
         self._enable_proofread_stage = False
+        # 和歌/俳句/字谜的双语保留。默认开启：
+        # 这类书（百人一首、俳句集、字谜推理）若把原文译掉，谜题就不成立；
+        # 而普通小说里没有这类文本，规则不触发，开了也没有副作用。
+        self._enable_verse_bilingual = True
         self._enable_polish = False
         self._proofread_genre = "auto"
         self._proofread_tone = "auto"
@@ -944,6 +950,7 @@ class ConfigBridge(QObject):
             "api_timeout": self._apiTimeoutChanged,
             "enable_proofread": self._enableProofreadChanged,
             "enable_proofread_stage": self._enableProofreadStageChanged,
+            "enable_verse_bilingual": self._enableVerseBilingualChanged,
             "enable_polish": self._enablePolishChanged,
             "proofread_genre": self._proofreadGenreChanged,
             "proofread_tone": self._proofreadToneChanged,
@@ -1744,6 +1751,13 @@ class ConfigBridge(QObject):
     def enableProofreadStage(self, val: bool):
         if val != self._enable_proofread_stage:
             self._enable_proofread_stage = val; self._emit_changed(self._enableProofreadStageChanged)
+
+    @Property(bool, notify=_enableVerseBilingualChanged)
+    def enableVerseBilingual(self) -> bool: return self._enable_verse_bilingual
+    @enableVerseBilingual.setter
+    def enableVerseBilingual(self, val: bool):
+        if val != self._enable_verse_bilingual:
+            self._enable_verse_bilingual = val; self._emit_changed(self._enableVerseBilingualChanged)
 
     @Property(bool, notify=_enablePolishChanged)
     def enablePolish(self) -> bool: return self._enable_polish

@@ -345,6 +345,25 @@ Page {
                         }
 
                         CheckBox {
+                            id: verseBilingualCheckBox
+                            text: "和歌 / 俳句 / 字谜保留日文原文与中文对照"
+                            checked: cfg ? cfg.enableVerseBilingual : true
+                            onCheckedChanged: {
+                                if (cfg) {
+                                    cfg.enableVerseBilingual = checked
+                                }
+                            }
+
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 400
+                            ToolTip.text: "和歌、俳句、川柳、字谜、回文、绕口令这类内容，"
+                                          + "谜题建立在读音和字形上，译成中文后谜题就不成立了。"
+                                          + "开启后遇到这类文本会输出「原文：…／译文：…」两行；"
+                                          + "普通小说没有这类内容，开了也不影响。"
+                                          + "关闭则一律只译中文。"
+                        }
+
+                        CheckBox {
                             id: polishCheckBox
                             text: "启用译后润色（在校对基础上消除翻译腔，会增加 API 调用）"
                             checked: cfg ? cfg.enablePolish : false
