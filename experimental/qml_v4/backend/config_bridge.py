@@ -414,7 +414,6 @@ _CONFIG_KEYS = [
     "max_workers", "batch_size", "max_batch_length", "max_text_size_for_batch", "api_timeout",
     "direction", "enable_thinking", "enable_proofread", "enable_proofread_stage", "enable_polish", "proofread_genre", "proofread_tone",
     "enable_verse_bilingual",
-    "enable_term_annotation",
     "proofread_provider", "proofread_api_key", "proofread_api_url", "proofread_model",
     "allow_text_cache_reuse", "prompt_extra_instruction", "enable_prompt_examples", "theme",
     "enable_notice_page", "notice_page_text", "notice_page_extra_note", "notice_page_show_original_title",
@@ -651,7 +650,6 @@ class ConfigBridge(QObject):
     _enableProofreadChanged = Signal()
     _enableProofreadStageChanged = Signal()
     _enableVerseBilingualChanged = Signal()
-    _enableTermAnnotationChanged = Signal()
     _enablePolishChanged = Signal()
     _proofreadGenreChanged = Signal()
     _proofreadToneChanged = Signal()
@@ -721,10 +719,6 @@ class ConfigBridge(QObject):
         # 这类书（百人一首、俳句集、字谜推理）若把原文译掉，谜题就不成立；
         # 而普通小说里没有这类文本，规则不触发，开了也没有副作用。
         self._enable_verse_bilingual = True
-        # 古典术语注音与脚注：默认关闭。
-        # 只对平安/镰仓等古典题材有意义（服饰、职官、朝廷仪式），
-        # 现代题材开了也只是多消耗 token，因此不默认开。
-        self._enable_term_annotation = False
         self._enable_polish = False
         self._proofread_genre = "auto"
         self._proofread_tone = "auto"
@@ -957,7 +951,6 @@ class ConfigBridge(QObject):
             "enable_proofread": self._enableProofreadChanged,
             "enable_proofread_stage": self._enableProofreadStageChanged,
             "enable_verse_bilingual": self._enableVerseBilingualChanged,
-            "enable_term_annotation": self._enableTermAnnotationChanged,
             "enable_polish": self._enablePolishChanged,
             "proofread_genre": self._proofreadGenreChanged,
             "proofread_tone": self._proofreadToneChanged,
@@ -1765,13 +1758,6 @@ class ConfigBridge(QObject):
     def enableVerseBilingual(self, val: bool):
         if val != self._enable_verse_bilingual:
             self._enable_verse_bilingual = val; self._emit_changed(self._enableVerseBilingualChanged)
-
-    @Property(bool, notify=_enableTermAnnotationChanged)
-    def enableTermAnnotation(self) -> bool: return self._enable_term_annotation
-    @enableTermAnnotation.setter
-    def enableTermAnnotation(self, val: bool):
-        if val != self._enable_term_annotation:
-            self._enable_term_annotation = val; self._emit_changed(self._enableTermAnnotationChanged)
 
     @Property(bool, notify=_enablePolishChanged)
     def enablePolish(self) -> bool: return self._enable_polish

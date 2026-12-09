@@ -381,135 +381,6 @@ def _build_body_heading_translation_map(
     return heading_translations
 
 
-def _collect_term_footnotes(translations: Dict[str, str]) -> Dict[str, Dict[str, str]]:
-    """按片段 ID 收集术语注解，供写回阶段转成脚注。
-
-    返回 ``{seg_id: {term: "术语（假名）：解释"}}``。
-
-    只收集、不改文本——正文里注解何时压缩、脚注编号从几开始，
-    要等逐节点写回时才知道（编号必须全书连续）。
-    """
-    out: Dict[str, Dict[str, str]] = {}
-    for seg_id, text in (translations or {}).items():
-        try:
-            annotations = tq.extract_term_annotations(str(text or ""))
-        except Exception:
-            continue
-        if not annotations:
-            continue
-        bucket: Dict[str, str] = {}
-        for item in annotations:
-            term = item.get("term") or ""
-            if term and term not in bucket:
-                bucket[term] = f"{term}（{item.get('kana')}）：{item.get('note')}"
-        if bucket:
-            out[str(seg_id)] = bucket
-    return out
-
-
-def _append_footnotes_to_document(
-    soup: Any,
-    footnote_counter: List[int],
-    pending: Dict[str, str],
-) -> None:
-    """把本轮插入的脚注追加到当前文档末尾。
-
-    采用与常见 EPUB 脚注一致的结构（正文上标 + 文末列表 + 返回链接）：
-
-        正文：<sup class="fnref"><a href="#fn3" id="fnref3">[3]</a></sup>
-        文末：<p><sup id="fn3">[3]</sup> 直衣（のうし）：… <a href="#fnref3" class="fnback">↩</a></p>
-    """
-    if not pending:
-        return
-    body = soup.find("body") if hasattr(soup, "find") else None
-    if body is None:
-        return
-
-    container = soup.new_tag("div")
-    container["class"] = "footnotes"
-    for number, note_text in pending.items():
-        para = soup.new_tag("p")
-        mark = soup.new_tag("sup")
-        mark["id"] = f"fn{number}"
-        mark.string = f"[{number}]"
-        para.append(mark)
-        para.append(NavigableString(f" {note_text} "))
-        back = soup.new_tag("a", href=f"#fnref{number}")
-        back["class"] = "fnback"
-        back["title"] = "返回原文"
-        back.string = "↩"
-        para.append(back)
-        container.append(para)
-    body.append(container)
-
-
-def _apply_term_footnotes(
-    node: Any,
-    text: str,
-    counter: List[int],
-    pending: Dict[str, str],
-    seen: Dict[str, int],
-) -> bool:
-    """把译文里的「术语（假名）：解释」拆成正文 + 上标 + 脚注条目。
-
-    返回 True 表示已按脚注结构渲染；False 表示译文没有注解，调用方照常处理。
-
-    `counter` 是全书共享的编号计数器（EPUB 脚注号必须连续）；
-    `pending` 收集当前文档新增的脚注（编号 → 条目文本）；
-    `seen` 记住已经编过号的术语，同一术语后文复用同一编号，
-    避免「直衣」在第一章出现 5 次就占 5 个脚注号。
-    """
-    annotations = tq.extract_term_annotations(text)
-    if not annotations:
-        return False
-
-    soup = node.find_parent("body")
-    parent = getattr(node, "parent", None)
-    if soup is None or parent is None:
-        return False
-
-    pieces: List[Any] = []
-    cursor = 0
-    for item in annotations:
-        raw = item["raw"]
-        pos = text.find(raw, cursor)
-        if pos < 0:
-            continue
-
-        before = text[cursor:pos]
-        if before:
-            pieces.append(NavigableString(before))
-
-        term = item["term"]
-        number = seen.get(term)
-        if number is None:
-            counter[0] += 1
-            number = counter[0]
-            seen[term] = number
-            pending[str(number)] = f"{term}（{item['kana']}）：{item['note']}"
-
-        # 正文只留术语本体，解释移到文末脚注
-        pieces.append(NavigableString(term))
-        sup = soup.new_tag("sup")
-        sup["class"] = "fnref"
-        link = soup.new_tag("a", href=f"#fn{number}")
-        link["id"] = f"fnref{number}"
-        link.string = f"[{number}]"
-        sup.append(link)
-        pieces.append(sup)
-        cursor = pos + len(raw)
-
-    tail = text[cursor:]
-    if tail:
-        pieces.append(NavigableString(tail))
-
-    if not pieces:
-        return False
-
-    node.replace_with(*pieces)
-    return True
-
-
 def apply_translations_to_book(
     plan: BookTextPlan,
     results: Dict[str, str],
@@ -528,22 +399,6 @@ def apply_translations_to_book(
         translations_by_id=translations_by_id,
     )
     ordered_cursor = 0
-
-    # 术语脚注：编号全书连续，因此用共享计数器与共享的「术语→编号」表。
-    # 每个文档单独收集新增脚注，写回结束时追加到该文档末尾。
-    footnote_counter: List[int] = [0]
-    footnote_seen: Dict[str, int] = {}
-    per_document_pending: Dict[int, Dict[str, str]] = {}
-
-    def _pending_for(node: Any) -> Dict[str, str]:
-        """按所属文档分桶收集脚注。
-
-        键必须能唯一标识「这个节点属于哪份文档」。用 body 元素本身作键：
-        `find_parent("body")` 返回的是同一个 BeautifulSoup 树里的同一个对象，
-        后续遍历 `plan.docs` 时也能拿到它，两边才对得上。
-        """
-        body = node.find_parent("body") if hasattr(node, "find_parent") else None
-        return per_document_pending.setdefault(id(body), {})
 
     for record in plan.text_tag_map:
         mode, _, tag = record[0], record[1], record[2]
@@ -564,11 +419,7 @@ def apply_translations_to_book(
                     clean_title,
                     looks_like_refusal,
                 )
-                if not translated:
-                    continue
-                if not _apply_term_footnotes(
-                    node, translated, footnote_counter, _pending_for(node), footnote_seen
-                ):
+                if translated:
                     node.replace_with(NavigableString(translated))
             continue
 
@@ -596,25 +447,10 @@ def apply_translations_to_book(
                     if child is not anchor:
                         child.extract()
                 anchor.clear()
-                anchor.append(NavigableString(tq.strip_term_annotations(translated)))
+                anchor.append(NavigableString(translated))
                 continue
         tag.clear()
-        if not _apply_term_footnotes(
-            tag, translated, footnote_counter, _pending_for(tag), footnote_seen
-        ):
-            tag.append(NavigableString(translated))
-
-    # 各文档写回完毕后，把脚注列表追加到文末。
-    # 键是 body 元素，与 _pending_for 保持同一套标识方式。
-    for entry in (getattr(plan, "docs", None) or []):
-        try:
-            soup = entry[1]
-        except (TypeError, IndexError):
-            continue
-        body = soup.find("body") if hasattr(soup, "find") else None
-        pending = per_document_pending.get(id(body))
-        if pending:
-            _append_footnotes_to_document(soup, footnote_counter, pending)
+        tag.append(NavigableString(translated))
 
 
 def build_toc_translation_map(

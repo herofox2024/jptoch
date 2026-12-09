@@ -580,68 +580,7 @@ def reveal_authorized_japanese_spans(text: str) -> str:
     return AUTHORIZED_JAPANESE_SPAN_RE.sub(lambda m: m.group("body"), text)
 
 
-# 古典术语注音/解释：「【直衣】（のうし）：平安时代贵族男性的日常便服。」
-#
-# 提示词要求模型对服饰、建筑、职官、仪式、佛教用语等首次出现时给出这种注解，
-# 后处理把它转成 EPUB 脚注（正文上标 + 文末列表）。
-#
-# 为什么用【】把术语框起来，而不是靠正则猜边界：
-#   不带括号时无法区分「术语前面是修饰语还是术语的一部分」。
-#   实测「他穿着蝶纹浮织的栌红叶叠色直衣（のうし）：…」，
-#   向左贪婪匹配会把术语识别成「浮织的栌红叶叠色直衣」。
-#   【】是最省事的确定性边界。
-TERM_ANNOTATION_RE = re.compile(
-    r"【(?P<term>[^】\r\n]{1,20})】"
-    r"[（(](?P<kana>[ぁ-んァ-ヶー]{2,12})[）)]"
-    r"[：:]\s*(?P<note>[^\n。]{4,60}。?)"
-)
-
-
-def _trim_term_leading(term: str) -> str:
-    """去掉术语前缀里可能粘连的助词（防御性保留，正常不会被触发）。"""
-    value = str(term or "").strip()
-    while len(value) > 1 and value[0] in _TERM_LEADING_PARTICLES:
-        value = value[1:]
-    return value
-
-
-# 术语前面若粘连了助词/连词，直接剥掉。
-_TERM_LEADING_PARTICLES = "的之与和及或把被在于对为以由从到"
-
-
-def extract_term_annotations(text: str) -> List[Dict[str, str]]:
-    """取出文本中的术语注解，返回 [{term, kana, note, raw}]。
-
-    用于写回阶段生成脚注。不会修改传入文本。
-    """
-    value = str(text or "")
-    if not value:
-        return []
-    out: List[Dict[str, str]] = []
-    for match in TERM_ANNOTATION_RE.finditer(value):
-        term = _trim_term_leading((match.group("term") or "").strip())
-        kana = (match.group("kana") or "").strip()
-        note = (match.group("note") or "").strip()
-        if not term or not kana or not note:
-            continue
-        out.append({"term": term, "kana": kana, "note": note, "raw": match.group(0)})
-    return out
-
-
-def strip_term_annotations(text: str) -> str:
-    """把「【术语】（假名）：解释」压成只剩「术语」。
-
-    写回正文时用：注解内容移到文末脚注区，正文只留术语本体，
-    否则一句话里塞满解释会读不下去。
-    """
-    value = str(text or "")
-    if not value or "【" not in value:
-        return value
-    return TERM_ANNOTATION_RE.sub(lambda m: _trim_term_leading(m.group("term")), value)
-
-
 def strip_allowed_japanese_notation(text: str) -> str:
-    """Ignore approved literal Japanese snippets that are not untranslated residue."""
     """Ignore approved literal Japanese snippets that are not untranslated residue."""
     if not text:
         return ""
