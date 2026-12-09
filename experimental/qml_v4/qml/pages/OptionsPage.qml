@@ -364,6 +364,25 @@ Page {
                         }
 
                         CheckBox {
+                            id: termAnnotationCheckBox
+                            text: "古典术语加注音与脚注（服饰、职官、仪式等，会增加 token）"
+                            checked: cfg ? cfg.enableTermAnnotation : false
+                            onCheckedChanged: {
+                                if (cfg) {
+                                    cfg.enableTermAnnotation = checked
+                                }
+                            }
+
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 400
+                            ToolTip.text: "平安、镰仓等古典题材常见「直衣」「渡殿」「摄政」这类词，"
+                                          + "中文读者往往不懂，而它们又常是推理线索。"
+                                          + "开启后首次出现时加假名注音和一句话解释，"
+                                          + "并自动排成 EPUB 脚注（正文上标 + 文末列表）。"
+                                          + "现代题材不需要开启。"
+                        }
+
+                        CheckBox {
                             id: polishCheckBox
                             text: "启用译后润色（在校对基础上消除翻译腔，会增加 API 调用）"
                             checked: cfg ? cfg.enablePolish : false

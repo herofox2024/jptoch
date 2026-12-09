@@ -559,6 +559,39 @@ DEFAULT_BATCH_VERSE_RULES = """和歌/俳句/字谜的处理（仅在遇到时�
   单纯拟声词（除声音本身是谜底）。"""
 
 
+# 古典术语的注音与解释规则。
+#
+# 为什么要单独一条：日文古典小说里满是平安时代的服饰、建筑、职官、
+# 佛事用语（直衣／渡殿／摄政／新尝祭…），中文读者没有背景知识。
+# 直译成「直衣」「渡殿」读者不懂；意译成「便服」「走廊」又丢掉文化信息，
+# 而且后文往往要拿这些名词做推理线索。
+#
+# 实测对照（《歌人侦探定家·贰》两版译本）：
+#   旧版加了 521 处脚注、221 处日文注音，可读性明显更高；
+#   新版完全没有注解，读者读到「栌红叶叠色的直衣」时无从理解。
+#
+# 输出格式固定为「术语（假名）：解释」，后处理据此转成 EPUB 脚注
+# （见 translation_quality.extract_term_annotation / 写回阶段的脚注生成）。
+DEFAULT_BATCH_TERM_ANNOTATION_RULES = """古典术语的注音与解释（仅在遇到时生效）：
+- 平安/镰仓时代题材里，遇到现代中文读者不熟悉的**服饰、建筑、职官、
+  朝廷仪式、佛教用语、和歌技法**等专有名词，首次出现时按此格式给出注解：
+
+    【术语】（假名）：一句话解释
+
+  例如：
+    【直衣】（のうし）：平安时代贵族男性的日常便服。
+    【渡殿】（わたどの）：连接各殿舍的带屋顶渡廊。
+
+- 术语必须用【】包起来。这是后处理识别标记，不能省略，也不能换成
+  「」『』（）等其他括号——否则无法确定术语从哪开始、到哪结束。
+- 只注解**首次出现**，后文再用同一词时不再重复，避免全书堆满注解。
+- 只注解确实需要背景知识的词；普通词汇（雪、父亲、宅邸）不要注解。
+- 假名用平假名，不要写成罗马字。
+- 解释控制在一句、25 字以内，说清「是什么」即可，不要展开历史考证。
+- 该格式只用于文中的**行内**注解，不要另外生成脚注列表或参考文献。
+- 若某个术语在后文成为推理线索，注解要保留原文读音，读者才能对照和歌。"""
+
+
 PERFORMANCE_PRESETS = {
     "default": {
         "label": "默认",
@@ -935,6 +968,9 @@ class JaZhTranslator:
         enable_proofread: bool = False,
         # 和歌/俳句/字谜的双语保留：默认开启，普通小说不受影响（规则不触发）。
         enable_verse_bilingual: bool = True,
+        # 古典术语注音与解释（生成脚注）：默认关闭。
+        # 只对平安/镰仓等古典题材有意义，现代小说开了也只会浪费 token。
+        enable_term_annotation: bool = False,
         proofread_genre: str = "general",
         proofread_tone: str = "neutral",
         proofread_model: Optional[str] = None,  # P3-⑥: 校对专用模型
@@ -1191,6 +1227,8 @@ class JaZhTranslator:
         self.enable_proofread = bool(enable_proofread)
         # 和歌/俳句/字谜的双语保留开关（控制是否把对应规则塞进提示词）
         self.enable_verse_bilingual = bool(enable_verse_bilingual)
+        # 古典术语注音/解释开关（生成脚注）
+        self.enable_term_annotation = bool(enable_term_annotation)
         # 润色档：在校对基础上额外消除翻译腔、还原语气。依赖校对 provider。
         self.enable_polish = bool(enable_polish)
         self.proofread_genre = proofread_genre if proofread_genre in GENRE_LABELS else "general"
@@ -4303,6 +4341,17 @@ JSON 顶层字段：
                 if template_verse:
                     verse_rules = resolve_template_vars(template_verse, target_lang="简体中文")
 
+        # 古典术语的注音与解释规则。
+        # 与 verse_rules 同一套逻辑：有占位符就替换，没有就追加，
+        # 保证用户自定义模板也不会丢掉这条规则。
+        term_rules = ""
+        if bool(getattr(self, "enable_term_annotation", True)):
+            term_rules = DEFAULT_BATCH_TERM_ANNOTATION_RULES
+            if self._output_format_data:
+                template_term = self._output_format_data.get("optional_term_rules", "")
+                if template_term:
+                    term_rules = resolve_template_vars(template_term, target_lang="简体中文")
+
         # 尝试从模板加载
         if self._output_format_data:
             template = self._output_format_data.get("system_prompt_template", "")
@@ -4318,9 +4367,10 @@ JSON 顶层字段：
                     no_extract = self._output_format_data.get("system_prompt_no_extract", "")
                     optional_rules = no_extract if no_extract else '\n当未启用术语抽取时，必须返回 "new_terms": []。'
 
-                # 旧版自定义模板没有 quality / verse 占位符，先按原样替换，再单独追加。
+                # 旧版自定义模板没有 quality / verse / term 占位符，先按原样替换，再单独追加。
                 has_quality_placeholder = "{{{optional_quality_rules}}}" in template
                 has_verse_placeholder = "{{{optional_verse_rules}}}" in template
+                has_term_placeholder = "{{{optional_term_rules}}}" in template
                 system_prompt = resolve_template_vars(
                     template,
                     system_prompt_base=base_part or base_prompt,
@@ -4328,12 +4378,15 @@ JSON 顶层字段：
                     optional_extraction_rules=optional_rules,
                     optional_quality_rules=quality_rules,
                     optional_verse_rules=verse_rules,
+                    optional_term_rules=term_rules,
                     target_lang="简体中文"
                 )
                 if not has_quality_placeholder and quality_rules:
                     system_prompt = system_prompt.rstrip() + "\n\n" + quality_rules
                 if not has_verse_placeholder and verse_rules:
                     system_prompt = system_prompt.rstrip() + "\n\n" + verse_rules
+                if not has_term_placeholder and term_rules:
+                    system_prompt = system_prompt.rstrip() + "\n\n" + term_rules
 
                 # 追加术语提取规则
                 if self.extract_glossary and self._extraction_prompt_data:
