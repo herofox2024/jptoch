@@ -550,6 +550,17 @@ def scan_japanese_residue_in_docs(docs: List[Any]) -> JapaneseResidueScan:
             raw = str(node).strip()
             if not raw:
                 continue
+            # 和歌/俳句/字谜的双语块：「<日文原文>\n译文：<中文>」。
+            #
+            # 为什么在这里再判一次：翻译阶段虽然已经把原文标记成 [[ja:…]]，
+            # 但写回文档时为避免标记泄漏到成品，又把它还原成了纯文本；
+            # 而本函数扫描的正是写回之后的文档树，标记已经不存在了。
+            # 结果就是——期望的双语输出反而被判成 high 风险残留并阻止保存。
+            #
+            # 因此这里按「末行以『译文：』开头」这个结构特征识别：
+            # 有译文行就说明原文是被有意保留的引用，不是漏译。
+            if tq.is_bilingual_verse_block(raw):
+                continue
             classification = tq.classify_japanese_residue(raw)
             risk = str(classification.get("risk") or "none")
             fragments = list(classification.get("fragments") or [])

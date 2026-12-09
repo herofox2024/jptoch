@@ -482,6 +482,59 @@ BILINGUAL_VERSE_RE = re.compile(
 )
 
 
+def is_bilingual_verse_block(text: str) -> bool:
+    """判断这是否是「和歌原文 + 中文译文」的双语块。
+
+    形态（换行分隔，译文行可以带「译文：」前缀，也可以不带）：
+
+        こひしくば　たづねきてみよ　しめぢがはら
+        译文：若你心念我，便来寻我吧
+
+    为什么需要这个判据：
+
+      翻译阶段会把原文标记成 ``[[ja:…]]`` 让残留检查放行，但写回文档时
+      为避免标记泄漏又还原成了纯文本；保存前的残留扫描读的是**写回之后**
+      的文档树，标记已经没了。于是期望的双语输出反而被判成 high 风险
+      并阻止整本书保存——实测《歌人侦探定家·贰》9 处和歌全部卡在这里。
+
+    判据刻意保持严格，避免把真漏译放过去：
+
+      * 必须至少两行；
+      * 最后一行必须含中文（汉字）；
+      * 前面的行必须含日文假名；
+      * 最后一行**不能**是纯日文（纯日文的「译文」行说明没译）。
+
+    真正的漏译（整段都是日文、没有任何中文译文行）不会被这个判据命中。
+    """
+    value = str(text or "").strip()
+    if not value:
+        return False
+
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return False
+
+    # 允许译文行带「译文：」前缀
+    last = re.sub(r"^(?:译文|中文|中译)[：:]\s*", "", lines[-1]).strip()
+    if not last:
+        return False
+
+    # 译文行必须有中文汉字；纯日文不算译文
+    if not re.search(r"[\u3400-\u9fff]", last):
+        return False
+    # 译文行本身若仍是整句日文（假名多、汉字少），说明没译
+    last_kana = len(JAPANESE_KANA_FRAGMENT_RE.findall(last))
+    if last_kana and not re.search(r"[\u3400-\u9fff]{2,}", last):
+        return False
+
+    # 前面的行必须含假名（确实是被引用的日文原文）
+    original_part = "\n".join(lines[:-1])
+    if not JAPANESE_KANA_RE.search(original_part):
+        return False
+
+    return True
+
+
 def mark_bilingual_verse_spans(text: str) -> str:
     """把双语对照块里的日文原文标记为授权引用，避免被当成未翻译残留。
 

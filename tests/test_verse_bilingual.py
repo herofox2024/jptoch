@@ -188,6 +188,108 @@ def test_full_lifecycle_no_leak_and_no_block():
     assert WAKA_ZH in final
 
 
+# --- 扫描阶段识别（真实故障）------------------------------------------
+#
+# 翻译阶段把原文标记成 [[ja:…]]，但写回文档时为避免标记泄漏又还原成了
+# 纯文本；保存前的残留扫描读的是**写回之后**的文档树，标记已经没了。
+# 结果：期望的双语输出被判成 high 风险并阻止保存。
+# 实测《歌人侦探定家·贰》9 处和歌全部卡在这里，书根本存不下来。
+
+
+def test_bilingual_block_requires_translation_line():
+    """必须有两行以上，且末行是中文译文。"""
+    assert tq.is_bilingual_verse_block("こひしくば　たづねきてみよ\n译文：若你心念我")
+    assert not tq.is_bilingual_verse_block("こひしくば　たづねきてみよ")
+
+
+def test_single_line_japanese_is_not_bilingual():
+    """单行日文绝不能被当成双语块——这是最常见的漏译形态。"""
+    for text in ["たづねきてみよ", "ありがとう", "どういうことよ"]:
+        assert not tq.is_bilingual_verse_block(text), f"单行日文被判成双语块: {text}"
+
+
+def test_translation_line_must_contain_chinese():
+    """末行必须有中文汉字，否则不是译文。
+
+    防「日文\\n日文」被判成双语块——两行都纯日文说明完全没翻译。
+    """
+    assert not tq.is_bilingual_verse_block("たづねきてみよ\nありがとう")
+    assert not tq.is_bilingual_verse_block("たづねきてみよ\n译文：")
+
+
+def test_translation_line_must_not_echo_original():
+    """译文行若只是照抄原文，说明没译。"""
+    assert not tq.is_bilingual_verse_block("たづねきてみよ\n译文：たづねきてみよ")
+    assert not tq.is_bilingual_verse_block("いさよひのころ\n译文：いさよひのころ")
+
+
+def test_original_line_must_contain_kana():
+    """原文行必须含假名，纯中文不算被引用的日文原文。"""
+    assert not tq.is_bilingual_verse_block("这是中文\n译文：这是译文")
+
+
+def test_bilingual_block_rejects_pure_japanese():
+    """整段纯日文（没有中文译文行）不是双语块——那是漏译。"""
+    assert not tq.is_bilingual_verse_block("「どういうことよ？」")
+    assert not tq.is_bilingual_verse_block("ありがとう")
+    assert not tq.is_bilingual_verse_block("そうしましょう。")
+
+
+def test_bilingual_block_rejects_untranslated_echo():
+    """译文行如果只是把原文抄一遍，不算已翻译。"""
+    assert not tq.is_bilingual_verse_block("たづねきてみよ\n译文：たづねきてみよ")
+
+
+def test_bilingual_block_requires_japanese_original():
+    """原文行必须含假名，纯中文件不算。"""
+    assert not tq.is_bilingual_verse_block("这是中文\n译文：这也是中文")
+
+
+def test_bilingual_block_accepts_prefixed_form():
+    """带「原文：」前缀的形式也要认。"""
+    assert tq.is_bilingual_verse_block("原文：こひしくば\n译文：若你心念我")
+
+
+def test_real_waka_from_report_is_recognized():
+    """用报告中 8 处真实和歌验证——它们当时全部被拦。"""
+    cases = [
+        "こひしくば　たづねきてみよ　しめぢがはら　そのしもつきの　いさよひのころ\n"
+        "译文：若你心念我，便来寻我吧——在标茅原，在那霜月十六夜前后",
+        "夜をこめて　とりのそら音は　はかるとも\n"
+        "译文：趁夜而来，纵然那鸡鸣是假声",
+        "君がため　春の野に出でて　若菜摘む\n"
+        "译文：为君故，春野采嫩菜",
+    ]
+    for text in cases:
+        assert tq.is_bilingual_verse_block(text), f"未识别: {text[:30]}"
+
+
+def test_residue_scan_skips_bilingual_blocks():
+    """残留扫描必须跳过双语块，但仍拦真漏译。
+
+    这条防的是「函数写好了但没接进扫描流程」。
+    """
+    from bs4 import BeautifulSoup
+
+    from backend.book_translation_service import scan_japanese_residue_in_docs
+
+    html = """<html><body>
+    <p>十一月十日。</p>
+    <p>こひしくば　たづねきてみよ　しめぢがはら
+译文：若你心念我，便来寻我</p>
+    <p>「どういうことよ？」</p>
+    </body></html>"""
+
+    soup = BeautifulSoup(html, "lxml")
+    docs = [(None, soup, soup.find_all("p"))]
+    scan = scan_japanese_residue_in_docs(docs)
+
+    assert scan.blocking_total == 1, (
+        f"应只拦 1 处真漏译，实际 {scan.blocking_total} 处：{scan.blocking_samples}"
+    )
+    assert "どういうことよ" in str(scan.blocking_samples)
+
+
 # --- 提示词 -------------------------------------------------------------
 
 
