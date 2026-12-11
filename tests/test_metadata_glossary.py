@@ -157,6 +157,9 @@ class _DummyTranslator:
     def __init__(self):
         self.glossary = {"Person": [{"original": "基础", "translation": "基礎"}]}
         self.glossary_fingerprint = "basefp000000000"
+        # translate_batch 重建索引时用到（真实实例总有）
+        self.glossary_categories = None
+        self._glossary_index = None
 
     def _build_batch_run(self, texts, **kwargs):
         class Ctx:
@@ -311,3 +314,85 @@ def test_pipeline_skips_when_disabled(monkeypatch):
 
     pipeline.BatchTranslateStage().process(Ctx())
     assert calls["extra"] is None, "关闭开关时仍加载了元数据术语表"
+
+
+# ---------------------------------------------------------------- 索引重建
+
+
+def _real_translator(tmp_path):
+    from translator import JaZhTranslator
+
+    t = JaZhTranslator(api_key="test", provider="deepseek", model="deepseek-chat")
+    t.glossary_path = tmp_path / "glossary.json"
+    t.glossary = {}
+    return t
+
+
+def test_extra_glossary_rebuilds_index(tmp_path, monkeypatch):
+    """核心回归：extra_glossary 必须重建术语索引。
+
+    真实故障（2026-12-11 排查）：
+      `translate_batch(extra_glossary=...)` 只更新 `self.glossary`，
+      没重建 `self._glossary_index`；而 `_select_glossary_entries`
+      走的是索引，于是新术语**永远选不中**——提示词里显示「无术语表」，
+      元数据固定译名完全失效，作者名依旧被译成「早峰薰」。
+
+    表面像「模型不遵守术语表」，实际是术语根本没进提示词。
+    """
+    import translator as translator_mod
+
+    t = _real_translator(tmp_path)
+    rebuilt = []
+    original_rebuild = translator_mod.gs_rebuild_glossary_index
+
+    def spy_rebuild(glossary, categories=None):
+        rebuilt.append(True)
+        return original_rebuild(glossary, categories)
+
+    monkeypatch.setattr(translator_mod, "gs_rebuild_glossary_index", spy_rebuild)
+    # 阻止真实 API
+    monkeypatch.setattr(t, "_run_batch_executor", lambda ctx: None)
+
+    extra = {"Person": [{"original": "テスト人物", "translation": "测试人物",
+                         "category": "Person", "policy": "force"}]}
+    try:
+        t.translate_batch(["テスト人物"], batch_size=1, extra_glossary=extra)
+    except Exception:
+        pass
+
+    assert rebuilt, "translate_batch 未重建术语索引——新术语会永远选不中"
+
+
+def test_rebuilt_index_selects_extra_terms(tmp_path):
+    """重建后的索引要能选中新术语（否则提示词仍是「无术语表」）。"""
+    import glossary_store as gs
+
+    t = _real_translator(tmp_path)
+    extra = {"Person": [{"original": "テスト人物", "translation": "测试人物",
+                         "category": "Person", "policy": "force"}]}
+    merged = mg.merge_glossary_with_extra(t.glossary, extra)
+    t.glossary = merged
+    t._glossary_index = gs.rebuild_glossary_index(merged, t.glossary_categories)
+
+    hits = t._select_glossary_entries("テスト人物")
+    assert hits, "重建后的索引仍选不中新术语"
+    assert hits[0]["translation"] == "测试人物"
+
+
+def test_extra_glossary_restores_index(tmp_path, monkeypatch):
+    """调用结束后索引必须还原，否则额外术语会泄漏到后续调用。"""
+    t = _real_translator(tmp_path)
+    before = t._glossary_index
+    monkeypatch.setattr(t, "_run_batch_executor", lambda ctx: None)
+
+    extra = {"Person": [{"original": "テスト人物", "translation": "测试人物",
+                         "category": "Person"}]}
+    try:
+        t.translate_batch(["テスト人物"], batch_size=1, extra_glossary=extra)
+    except Exception:
+        pass
+
+    assert t._glossary_index is before, "索引未还原，额外术语会泄漏"
+    assert "テスト人物" not in {
+        key for entries in t._glossary_index.values() for key, *_ in entries
+    }, "额外术语留在了索引里"

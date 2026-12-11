@@ -5694,6 +5694,7 @@ JSON 顶层字段：
         同一文本会因为术语表不同而错误复用旧译文。
         """
         saved_glossary = None
+        saved_glossary_index = None
         if extra_glossary:
             from metadata_glossary import (
                 merge_glossary_with_extra,
@@ -5701,9 +5702,16 @@ JSON 顶层字段：
             )
 
             saved_glossary = (self.glossary, self.glossary_fingerprint)
+            saved_glossary_index = getattr(self, "_glossary_index", None)
             merged = merge_glossary_with_extra(self.glossary, extra_glossary)
             self.glossary = merged
             self.glossary_fingerprint = metadata_glossary_fingerprint(merged)
+            # 必须同步重建索引：_select_glossary_entries 走的是
+            # self._glossary_index，只更新 self.glossary 会让新术语
+            # 永远选不中（表现为提示词里「无术语表」，元数据固定译名失效）。
+            self._glossary_index = gs_rebuild_glossary_index(
+                merged, getattr(self, "glossary_categories", None)
+            )
 
         try:
             ctx = self._build_batch_run(
@@ -5737,6 +5745,7 @@ JSON 顶层字段：
             # 否则本次的额外术语会泄漏到后续所有调用。
             if saved_glossary is not None:
                 self.glossary, self.glossary_fingerprint = saved_glossary
+                self._glossary_index = saved_glossary_index
 
     # ------------------------------------------------------------------
     # translate_batch 阶段实现
