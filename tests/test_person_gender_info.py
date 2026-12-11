@@ -239,3 +239,45 @@ def test_unknown_gender_marked_explicitly():
     ]
     note = gs.resolve_ambiguous_surnames(entries)["岩崎"]
     assert "性别不明" in note
+
+
+def test_same_person_variants_not_treated_as_family():
+    """同一人的不同写法不能算成「多位成员」。
+
+    真实场景：元数据固定译名表里为了覆盖各种错译，
+    同一位作者（はやみねかおる）会有多条：
+      早峰薰 / 早峰　薰（全角空格）/ 早峰 薰（半角空格）
+    它们译文都是「勇岭薰」，是同一人。若按「同姓 ≥2」判断，
+    会生成「早峰家有多位成员」的中性说明，反而把模型搞糊涂。
+    """
+    entries = [
+        {"original": "早峰薰", "translation": "勇岭薰", "category": "Person",
+         "info": "女性，推理小说作家"},
+        {"original": "早峰\u3000薰", "translation": "勇岭薰", "category": "Person"},
+        {"original": "早峰 薰", "translation": "勇岭薰", "category": "Person"},
+    ]
+    assert gs.resolve_ambiguous_surnames(entries) == {}, "同一人不应生成歧义说明"
+
+
+def test_alias_and_full_name_are_same_person():
+    """别名与本名（夢水 / 夢水清志郎）是同一人。"""
+    entries = [
+        {"original": "夢水清志郎", "translation": "梦水清志郎", "category": "Person",
+         "info": "男性，侦探"},
+        {"original": "夢水", "translation": "梦水", "category": "Person"},
+    ]
+    assert gs.resolve_ambiguous_surnames(entries) == {}
+
+
+def test_real_family_still_detected():
+    """真正的同姓不同人仍要检测出来。"""
+    entries = [
+        {"original": "岩崎亜衣", "translation": "岩崎亚衣", "category": "Person",
+         "info": "女性，长女"},
+        {"original": "岩崎一太郎", "translation": "岩崎一太郎", "category": "Person",
+         "info": "男性，父亲"},
+    ]
+    notes = gs.resolve_ambiguous_surnames(entries)
+    assert "岩崎" in notes
+    note = notes["岩崎"]
+    assert "亚衣" in note and "一太郎" in note

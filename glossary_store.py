@@ -728,8 +728,24 @@ def resolve_ambiguous_surnames(
     for surname, group in by_surname.items():
         if len(group) < 2:
             continue
+        # 同一人的不同写法不算「多位成员」：
+        #   * 早峰薰 / 早峰　薰（空格差异）→ 同一人
+        #   * 夢水 / 夢水清志郎（别名与本名）→ 同一人
+        # 判据：原文互为子串，或译文相同/互为子串。
+        clusters: List[List[Dict[str, Any]]] = []
+        for entry in sorted(group, key=lambda e: -len(str(e.get("original", "")))):
+            for cluster in clusters:
+                if any(_same_person(entry, other) for other in cluster):
+                    cluster.append(entry)
+                    break
+            else:
+                clusters.append([entry])
+        if len(clusters) < 2:
+            continue
         members: List[str] = []
-        for entry in group:
+        for cluster in clusters:
+            # 同一 cluster 用最长的那条（信息最全）
+            entry = max(cluster, key=lambda e: len(str(e.get("original", ""))))
             original = str(entry.get("original", entry.get("src", ""))).strip()
             translation = str(entry.get("translation", entry.get("dst", ""))).strip()
             idx = original.find(surname)
@@ -744,6 +760,29 @@ def resolve_ambiguous_surnames(
             f"此处指谁请依上下文判断，再决定敬称（先生/女士/小姐）。"
         )
     return notes
+
+
+def _same_person(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """判断两条术语是否指向同一个人。
+
+    同一人常有多种写法：
+      * 空格差异（早峰薰 / 早峰　薰）
+      * 本名与别名（夢水清志郎 / 夢水）
+      * 译文相同（模型对同一人给出同一译名）
+
+    判据：原文互为子串，或译文相同/互为子串。
+    取「宽松」是为了把同一人的变体归并；代价是可能把
+    「大山美咲」和「大山」当成一人——但那种情况本来也难以区分。
+    """
+    ao = str(a.get("original", a.get("src", ""))).strip()
+    bo = str(b.get("original", b.get("src", ""))).strip()
+    ad = str(a.get("translation", a.get("dst", ""))).strip()
+    bd = str(b.get("translation", b.get("dst", ""))).strip()
+    if ao and bo and (ao in bo or bo in ao):
+        return True
+    if ad and bd and (ad == bd or ad in bd or bd in ad):
+        return True
+    return False
 
 
 def _extract_surname_prefix(original: str) -> str:
