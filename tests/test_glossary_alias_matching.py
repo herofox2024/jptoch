@@ -129,12 +129,28 @@ def test_surname_call_matches_unique_owner():
     assert selected[0]["info"] == "女性，编辑"
 
 
-def test_shared_surname_does_not_match():
-    """「岩崎さん」不能匹配到任何一个人（避免性别用错）。"""
+def test_shared_surname_matches_neutral_note():
+    """「岩崎さん」不能匹配到某一个具体的人（避免性别用错）。
+
+    改动前：同姓时姓氏别名被丢弃，「岩崎さん」匹配不到任何术语，
+    提示词里没有任何依据，模型只能现场猜「先生」还是「女士」——
+    实测《消失的总生岛》因此出现「池村先生」64 次（池村春美是女演员）。
+
+    改动后：同姓时补一条**中性说明**，只讲「该姓有多位成员」，
+    不指定性别，让模型按上下文判断。
+    """
     snapshot = _family_snapshot()
     index = rebuild_glossary_index(snapshot, ["Person"])
     selected = select_glossary_entries("岩崎さんが来た。", snapshot, ["Person"], 30, index)
-    assert not selected, f"岩崎さん 错误匹配到 {[s['original'] for s in selected]}"
+
+    assert selected, "岩崎さん 未匹配到任何术语"
+    hit = selected[0]
+    assert hit["original"] == "岩崎", f"应命中姓氏本身，实际 {hit['original']}"
+    assert hit.get("policy") == "reference", "中性说明不应强制改写"
+    info = hit.get("info", "")
+    assert "多位成员" in info
+    # 不能把某一个人的性别当成结论——「岩崎さん」可能是任何一人
+    assert "亚衣" in info and "一太郎" in info, "说明应列出多位成员"
 
 
 def test_full_name_still_matches():

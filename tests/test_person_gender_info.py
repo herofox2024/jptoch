@@ -29,6 +29,8 @@ for _path in (ROOT, QML_ROOT):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+import glossary_store as gs  # noqa: E402
+
 
 # --- 提示词要求 -----------------------------------------------------------
 
@@ -160,3 +162,80 @@ def test_info_reaches_prompt_text(tmp_path):
     hits = gs.select_glossary_entries("池村春美", data, gs.DEFAULT_GLOSSARY_CATEGORIES, 10, index)
     text = gs.build_glossary_text(data, gs.DEFAULT_GLOSSARY_CATEGORIES, hits)
     assert "女性" in text, "info 未进入提示词文本"
+
+
+# --- 同姓歧义 -------------------------------------------------------------
+
+
+def _iwazaki_family():
+    """岩崎家五口，都声明姓氏别名「岩崎」。"""
+    return [
+        {"original": "岩崎亜衣", "translation": "岩崎亚衣", "category": "Person",
+         "aliases": ["岩崎"], "info": "女性，长女"},
+        {"original": "岩崎真衣", "translation": "岩崎真衣", "category": "Person",
+         "aliases": ["岩崎"], "info": "女性，次女"},
+        {"original": "岩崎美衣", "translation": "岩崎美衣", "category": "Person",
+         "aliases": ["岩崎"], "info": "女性，三女"},
+        {"original": "岩崎羽衣", "translation": "岩崎羽衣", "category": "Person",
+         "aliases": ["岩崎"], "info": "女性，母亲"},
+        {"original": "岩崎一太郎", "translation": "岩崎一太郎", "category": "Person",
+         "aliases": ["岩崎"], "info": "男性，父亲"},
+    ]
+
+
+def test_ambiguous_surname_gets_neutral_note():
+    """同姓多人时，姓氏应得到中性说明，而不是某个人的性别。"""
+    notes = gs.resolve_ambiguous_surnames(_iwazaki_family())
+    assert "岩崎" in notes
+    note = notes["岩崎"]
+    assert "多位成员" in note
+    assert "亚衣" in note and "一太郎" in note
+    assert "男" in note and "女" in note
+
+
+def test_unique_surname_has_no_note():
+    """单人不产生歧义说明。"""
+    entries = [{"original": "池村春美", "translation": "池村春美",
+                "category": "Person", "info": "女性，主演女演员"}]
+    assert gs.resolve_ambiguous_surnames(entries) == {}
+
+
+def test_surname_call_injects_neutral_note():
+    """「岩崎さん」命中的应是中性说明，且不带强制策略。"""
+    data = {"Person": _iwazaki_family()}
+    index = gs.rebuild_glossary_index(data, gs.DEFAULT_GLOSSARY_CATEGORIES)
+    hits = gs.select_glossary_entries("岩崎さんが来た", data, gs.DEFAULT_GLOSSARY_CATEGORIES, 30, index)
+
+    assert hits, "同姓称呼未获得任何依据"
+    assert hits[0]["original"] == "岩崎"
+    assert hits[0].get("policy") == "reference", "中性说明不能强制改写"
+    assert "多位成员" in hits[0].get("info", "")
+
+
+def test_full_name_still_gets_specific_gender():
+    """全名仍应命中具体人物，拿到确切性别。"""
+    data = {"Person": _iwazaki_family()}
+    index = gs.rebuild_glossary_index(data, gs.DEFAULT_GLOSSARY_CATEGORIES)
+    hits = gs.select_glossary_entries("岩崎一太郎", data, gs.DEFAULT_GLOSSARY_CATEGORIES, 10, index)
+
+    assert hits
+    assert hits[0]["original"] == "岩崎一太郎"
+    assert hits[0].get("info") == "男性，父亲"
+
+
+def test_note_text_lists_members_in_order():
+    """说明要列出全部同姓成员，漏掉任何一个都会让模型判断出错。"""
+    notes = gs.resolve_ambiguous_surnames(_iwazaki_family())
+    note = notes["岩崎"]
+    for name in ["亚衣", "真衣", "美衣", "羽衣", "一太郎"]:
+        assert name in note, f"说明漏掉了 {name}"
+
+
+def test_unknown_gender_marked_explicitly():
+    """info 缺失时不能瞎猜，要写明「性别不明」。"""
+    entries = [
+        {"original": "岩崎亜衣", "translation": "岩崎亚衣", "category": "Person"},
+        {"original": "岩崎一太郎", "translation": "岩崎一太郎", "category": "Person"},
+    ]
+    note = gs.resolve_ambiguous_surnames(entries)["岩崎"]
+    assert "性别不明" in note

@@ -689,6 +689,87 @@ def resolve_safe_aliases(
     return result
 
 
+def resolve_ambiguous_surnames(
+    entries: List[Dict[str, Any]],
+) -> Dict[str, str]:
+    """为「同姓多人」生成中性的姓氏说明，返回 {姓氏: 说明文本}。
+
+    背景（真实问题）：
+      《消失的总生岛》里池村春美（女演员）被译成「池村先生」64 次，
+      同一人还出现「池村女士」「池村小姐」；《然后五个人消失了》里
+      梦水清志郎（男）被叫「梦水小姐」29 次。根因是「さん」不带性别。
+
+      第一步（Person 加 info）让模型知道性别，但**同姓**时不能把
+      某一个人的性别注入——「岩崎さん」可能是五口人中的任何一个，
+      注入亚衣的性别会在指一太郎时「用错」，比不注入更糟。
+
+    做法：
+      同姓时**不注入任何单一性别**，改为告诉模型「该姓有多位成员」，
+      让它按上下文判断。policy 用 reference（仅供参考，不强制改写）。
+
+    判据：
+      取条目前两个汉字作为姓氏；同姓条目 ≥2 即视为歧义。
+      取前两个汉字而不是一个，是为了避免「岩」这种单字前缀把
+      岩崎、岩井、岩田混成一族。
+    """
+    by_surname: Dict[str, List[Dict[str, Any]]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        original = str(entry.get("original", entry.get("src", ""))).strip()
+        if not original:
+            continue
+        surname = _extract_surname_prefix(original)
+        if not surname:
+            continue
+        by_surname.setdefault(surname, []).append(entry)
+
+    notes: Dict[str, str] = {}
+    for surname, group in by_surname.items():
+        if len(group) < 2:
+            continue
+        members: List[str] = []
+        for entry in group:
+            original = str(entry.get("original", entry.get("src", ""))).strip()
+            translation = str(entry.get("translation", entry.get("dst", ""))).strip()
+            idx = original.find(surname)
+            given = original[idx + len(surname):] if idx >= 0 else original
+            given_dst = translation[idx + len(surname):] if idx >= 0 and len(translation) >= idx + len(surname) else translation
+            label = given_dst or given or original
+            members.append(f"{label}（{_gender_from_info(entry.get('info', ''))}）")
+        if not members:
+            continue
+        notes[surname] = (
+            f"{surname}家有多位成员：{'、'.join(members)}。"
+            f"此处指谁请依上下文判断，再决定敬称（先生/女士/小姐）。"
+        )
+    return notes
+
+
+def _extract_surname_prefix(original: str) -> str:
+    """取姓名前两个汉字作为姓氏；不足两字时取一个。
+
+    只取汉字，避免把「亜衣（あい）」这类假名开头误当姓氏。
+    """
+    kanji = [c for c in str(original or "") if "\u3400" <= c <= "\u9fff"]
+    if len(kanji) >= 2:
+        return kanji[0] + kanji[1]
+    return kanji[0] if kanji else ""
+
+
+def _gender_from_info(info: Any) -> str:
+    """从 info 里提取性别标记，取不到就写「性别不明」。"""
+    text = str(info or "").strip()
+    if not text:
+        return "性别不明"
+    head = text[:4]
+    if "男" in head:
+        return "男"
+    if "女" in head:
+        return "女"
+    return "性别不明"
+
+
 def rebuild_glossary_index(glossary: Dict[str, Any], categories: Optional[List[str]] = None) -> Dict[str, List[Tuple[str, str, str, str, str]]]:
     categories = categories or DEFAULT_GLOSSARY_CATEGORIES
     index: Dict[str, List[Tuple[str, str, str, str, str]]] = {}
@@ -747,6 +828,12 @@ def rebuild_glossary_index(glossary: Dict[str, Any], categories: Optional[List[s
             for entry in all_entries:
                 original = str(entry.get("original", entry.get("src", ""))).strip()
                 _add_with_aliases(entry, safe_map.get(original, []))
+            # 同姓多人时，姓氏别名被 resolve_safe_aliases 丢弃，
+            # 提示词里就没有任何依据，模型只能现场猜「先生/女士」。
+            # 这里补一条**中性说明**：不指定性别，只说明该姓有多位成员。
+            if category == "Person":
+                for surname, note in resolve_ambiguous_surnames(all_entries).items():
+                    _add(surname, surname, "", "reference", note)
     else:
         for k, v in glossary.items():
             if isinstance(v, dict):
