@@ -63,7 +63,7 @@ PROVIDER_CAPABILITY = {
     "glm": "智谱免费版限制并发 ≤2，batch ≤2",
     "gemini": "Gemini 免费版有限流",
     "wenxin": "文心一言/千帆：建议先低并发低批量测试，旧版 access_token RPC 接口不兼容",
-    "longcat": "LongCat：已自动限制并发≤4、batch≤4；遇到内容审核会拆分/降级处理",
+    "longcat": "LongCat：已自动限制并发≤8、batch≤4；遇到内容审核会拆分/降级处理",
     "hymt2": "Hy-MT2 本地：CPU 限制并发=1、batch=1；GPU 默认 4/4，最大并发≤6、batch≤8；适合离线初译或审核备用",
 }
 
@@ -83,10 +83,10 @@ PROVIDER_RATE_PRESETS = {
     "longcat": {
         "key": "longcat",
         "label": "LongCat 推荐",
-        "hint": "建议并发 4、批量 4；适合稳态翻译，避免审核/长尾抖动。",
-        "rpm": 24,
+        "hint": "建议并发 8、批量 4；实测 1~96 并发均无 429，TPM 峰值约 9 万。",
+        "rpm": 48,
         "tpm": 90000,
-        "max_workers": 4,
+        "max_workers": 8,
         "batch_size": 4,
         "max_batch_length": 1200,
         "max_text_size_for_batch": 260,
@@ -228,12 +228,12 @@ MODEL_PROMPT_PRESETS = [
         "label": "LongCat 平衡",
         "category": "workflow",
         "source": "builtin",
-        "hint": "LongCat 2.0 预设：较低并发和批量，减少长尾请求和 UI 压力，适合稳定运行。",
+        "hint": "LongCat 预设：并发 8，兼顾速度与长尾请求的稳定性。",
         "values": {
             "provider": "longcat",
             "api_url": LONGCAT_API_URL,
             "model": LONGCAT_MODEL,
-            "max_workers": 4,
+            "max_workers": 8,
             "batch_size": 4,
             "max_batch_length": 4000,
             "max_text_size_for_batch": 600,

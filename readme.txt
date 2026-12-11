@@ -110,7 +110,7 @@
   在「API」页下方的「rpm / tpm / 并发 / 批量」处：
 
     DeepSeek     并发 4，批量 6        （点「DeepSeek 推荐」自动填）
-    LongCat      并发 2，批量 4        （点「LongCat 推荐」自动填）
+    LongCat      并发 8，批量 4        （点「LongCat 推荐」自动填）
     其他服务     并发 2，批量 3        先保守，跑通了再往上加
 
   说明：
