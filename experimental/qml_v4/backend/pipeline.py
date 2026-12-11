@@ -399,6 +399,21 @@ class BatchTranslateStage(PipelineStage):
         if ctx.translator is None:
             raise RuntimeError("BatchTranslateStage requires ctx.translator")
 
+        # 元数据固定译名表（作者、出版方等）。
+        #
+        # 为什么不用全局术语表：全局表可能有几千条，整表注入会显著抬高
+        # 每次请求的输入 token，还会把其他作者的术语串进本书。
+        # 这张表小而精，只在需要时合并进本次调用。
+        extra_glossary = None
+        if bool(ctx.config.get("enable_metadata_glossary", True)):
+            try:
+                from metadata_glossary import load_metadata_glossary
+
+                extra_glossary = load_metadata_glossary() or None
+            except Exception as exc:
+                logger.debug("[model_translate] 加载元数据术语表失败: %s", exc)
+                extra_glossary = None
+
         ctx.results = ctx.translator.translate_batch(
             ctx.texts,
             progress_callback=ctx.progress_callback,
@@ -408,6 +423,7 @@ class BatchTranslateStage(PipelineStage):
             # 传片段 ID 作为缓存作用域：书内重复段落各占一个缓存条目，
             # 不会因为原文相同而互相复用译文。
             segment_ids=list(getattr(ctx.text_plan, "segment_ids", None) or []) or None,
+            extra_glossary=extra_glossary,
         )
         ordered = getattr(ctx.translator, "last_ordered_results", [])
         if isinstance(ordered, list) and len(ordered) == len(ctx.texts):

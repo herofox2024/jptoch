@@ -1984,6 +1984,8 @@ class TranslateBridge(QObject):
             # `_make_config` 是白名单式构造，漏一项就等于该配置永远传不到翻译器
             # （「全书统一校对」就因此失效过一轮）。
             "enable_verse_bilingual": bool(getattr(cfg, "enableVerseBilingual", True)),
+            # 元数据固定译名表（作者、出版方等），默认开启
+            "enable_metadata_glossary": bool(getattr(cfg, "enableMetadataGlossary", True)),
             # 全书统一校对开关。
             #
             # 必须显式列在这里：`_make_config` 是白名单式构造，只挑它认识的键，

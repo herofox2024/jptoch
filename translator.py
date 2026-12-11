@@ -5657,6 +5657,7 @@ JSON 顶层字段：
         batch_size: Optional[int] = None,
         context_texts: Optional[List[str]] = None,
         segment_ids: Optional[List[str]] = None,
+        extra_glossary: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, str]:
         """并发批量翻译多个文本。
 
@@ -5671,33 +5672,62 @@ JSON 顶层字段：
         5. `_finalize_batches`    最终校验、残留汇总、抛错或返回
 
         所有跨阶段状态显式放在 `BatchRunContext` 上，不再依赖闭包捕获顺序。
+
+        `extra_glossary`（可选）：本次调用**额外合并**的术语表，
+        用于元数据固定译名（作者、出版方等）。
+
+        为什么用「临时合并」而不是让用户开启全局术语表：
+        全局术语表可能有几千条，整表注入会显著抬高每次请求的输入 token，
+        还可能把其他作者的术语串进本书。元数据固定译名通常只有几条，
+        单独一张表、只在需要时合并，代价可忽略。
+
+        合并后必须重算 `glossary_fingerprint`，否则缓存键不变，
+        同一文本会因为术语表不同而错误复用旧译文。
         """
-        ctx = self._build_batch_run(
-            texts,
-            batch_size=batch_size,
-            context_texts=context_texts,
-            segment_ids=segment_ids,
-        )
-        ctx.progress_callback = progress_callback
-        ctx.item_callback = item_callback
-        ctx.proofread_callback = proofread_callback
+        saved_glossary = None
+        if extra_glossary:
+            from metadata_glossary import (
+                merge_glossary_with_extra,
+                metadata_glossary_fingerprint,
+            )
 
-        self._collect_cached(ctx)
+            saved_glossary = (self.glossary, self.glossary_fingerprint)
+            merged = merge_glossary_with_extra(self.glossary, extra_glossary)
+            self.glossary = merged
+            self.glossary_fingerprint = metadata_glossary_fingerprint(merged)
 
-        if not ctx.uncached_unique:
+        try:
+            ctx = self._build_batch_run(
+                texts,
+                batch_size=batch_size,
+                context_texts=context_texts,
+                segment_ids=segment_ids,
+            )
+            ctx.progress_callback = progress_callback
+            ctx.item_callback = item_callback
+            ctx.proofread_callback = proofread_callback
+
+            self._collect_cached(ctx)
+
+            if not ctx.uncached_unique:
+                if ctx.progress_callback:
+                    ctx.progress_callback(ctx.completed, ctx.total)
+                return self._finalize_cache_only(ctx)
+
+            # 批量大小调整必须在首次进度回调之前完成：回调可能读取
+            # `translate_fast_batch_mode` 等统计，顺序与原实现一致。
+            self._adjust_batch_size_for_provider(ctx)
             if ctx.progress_callback:
                 ctx.progress_callback(ctx.completed, ctx.total)
-            return self._finalize_cache_only(ctx)
 
-        # 批量大小调整必须在首次进度回调之前完成：回调可能读取
-        # `translate_fast_batch_mode` 等统计，顺序与原实现一致。
-        self._adjust_batch_size_for_provider(ctx)
-        if ctx.progress_callback:
-            ctx.progress_callback(ctx.completed, ctx.total)
-
-        self._prepare_batch_plan(ctx)
-        self._run_batch_executor(ctx)
-        return self._finalize_batches(ctx)
+            self._prepare_batch_plan(ctx)
+            self._run_batch_executor(ctx)
+            return self._finalize_batches(ctx)
+        finally:
+            # 无论成功、失败还是抛错，都要把术语表还原，
+            # 否则本次的额外术语会泄漏到后续所有调用。
+            if saved_glossary is not None:
+                self.glossary, self.glossary_fingerprint = saved_glossary
 
     # ------------------------------------------------------------------
     # translate_batch 阶段实现

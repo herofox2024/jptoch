@@ -414,6 +414,7 @@ _CONFIG_KEYS = [
     "max_workers", "batch_size", "max_batch_length", "max_text_size_for_batch", "api_timeout",
     "direction", "enable_thinking", "enable_proofread", "enable_proofread_stage", "enable_polish", "proofread_genre", "proofread_tone",
     "enable_verse_bilingual",
+    "enable_metadata_glossary",
     "proofread_provider", "proofread_api_key", "proofread_api_url", "proofread_model",
     "allow_text_cache_reuse", "prompt_extra_instruction", "enable_prompt_examples", "theme",
     "enable_notice_page", "notice_page_text", "notice_page_extra_note", "notice_page_show_original_title",
@@ -650,6 +651,7 @@ class ConfigBridge(QObject):
     _enableProofreadChanged = Signal()
     _enableProofreadStageChanged = Signal()
     _enableVerseBilingualChanged = Signal()
+    _enableMetadataGlossaryChanged = Signal()
     _enablePolishChanged = Signal()
     _proofreadGenreChanged = Signal()
     _proofreadToneChanged = Signal()
@@ -719,6 +721,9 @@ class ConfigBridge(QObject):
         # 这类书（百人一首、俳句集、字谜推理）若把原文译掉，谜题就不成立；
         # 而普通小说里没有这类文本，规则不触发，开了也没有副作用。
         self._enable_verse_bilingual = True
+        # 元数据固定译名表（作者、出版方等）：默认开启。
+        # 用一张独立的小表，避免为了几条固定译名而注入数千条全局术语。
+        self._enable_metadata_glossary = True
         self._enable_polish = False
         self._proofread_genre = "auto"
         self._proofread_tone = "auto"
@@ -951,6 +956,7 @@ class ConfigBridge(QObject):
             "enable_proofread": self._enableProofreadChanged,
             "enable_proofread_stage": self._enableProofreadStageChanged,
             "enable_verse_bilingual": self._enableVerseBilingualChanged,
+            "enable_metadata_glossary": self._enableMetadataGlossaryChanged,
             "enable_polish": self._enablePolishChanged,
             "proofread_genre": self._proofreadGenreChanged,
             "proofread_tone": self._proofreadToneChanged,
@@ -1758,6 +1764,13 @@ class ConfigBridge(QObject):
     def enableVerseBilingual(self, val: bool):
         if val != self._enable_verse_bilingual:
             self._enable_verse_bilingual = val; self._emit_changed(self._enableVerseBilingualChanged)
+
+    @Property(bool, notify=_enableMetadataGlossaryChanged)
+    def enableMetadataGlossary(self) -> bool: return self._enable_metadata_glossary
+    @enableMetadataGlossary.setter
+    def enableMetadataGlossary(self, val: bool):
+        if val != self._enable_metadata_glossary:
+            self._enable_metadata_glossary = val; self._emit_changed(self._enableMetadataGlossaryChanged)
 
     @Property(bool, notify=_enablePolishChanged)
     def enablePolish(self) -> bool: return self._enable_polish

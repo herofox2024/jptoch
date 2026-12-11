@@ -364,6 +364,24 @@ Page {
                         }
 
                         CheckBox {
+                            id: metadataGlossaryCheckBox
+                            text: "元数据固定译名（作者、出版方跨书统一，如「はやみねかおる→勇岭薰」）"
+                            checked: cfg ? cfg.enableMetadataGlossary : true
+                            onCheckedChanged: {
+                                if (cfg) {
+                                    cfg.enableMetadataGlossary = checked
+                                }
+                            }
+
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 400
+                            ToolTip.text: "作者、出版方这类信息跨书共享，同一作者在不同书里被译成不同名字会让书架排序混乱。"
+                                          + "开启后使用独立的「元数据术语表」（默认只有几条），"
+                                          + "不会把数千条全局术语塞进每次请求。"
+                                          + "表文件：~/.epub_translator/metadata_glossary.json"
+                        }
+
+                        CheckBox {
                             id: polishCheckBox
                             text: "启用译后润色（在校对基础上消除翻译腔，会增加 API 调用）"
                             checked: cfg ? cfg.enablePolish : false
