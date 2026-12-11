@@ -8,7 +8,14 @@ import "components"
 
 ApplicationWindow {
     id: appWindow
-    visible: false
+    // 启动时先隐藏，等 main.py 的 root_window.show() 再显示（配合启动画面）。
+    //
+    // 这里必须用 visibility 而不是 visible：ApplicationWindow 同时继承
+    // Item（有 visible）与 Window（有 visibility），两者都被赋值时
+    // QML 引擎会报 "Conflicting properties 'visible' and 'visibility'"。
+    // 而 restoreWindowGeometry 里设置的是 visibility = Window.Maximized，
+    // 所以统一到 visibility 这一套。
+    visibility: Window.Hidden
     // 默认尺寸；启动后用配置里记录的几何覆盖（见 restoreWindowGeometry）。
     width: 1420
     height: 860

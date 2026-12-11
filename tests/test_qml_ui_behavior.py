@@ -106,6 +106,41 @@ def test_stop_confirm_dialog_opens_and_blocks_direct_stop():
 # ---------------------------------------------------------------- 静态断言
 
 
+def test_window_does_not_mix_visible_and_visibility():
+    """ApplicationWindow 不能同时赋值 visible 与 visibility。
+
+    真实告警（每次启动打印）：
+        QML WARN: ApplicationWindow: Conflicting properties
+                  'visible' and 'visibility'
+
+    原因：ApplicationWindow 同时继承 Item（有 visible）与 Window（有
+    visibility）。历史代码用 `visible: false` 做启动隐藏，后来
+    restoreWindowGeometry 又用 `visibility = Window.Maximized`
+    还原最大化，两套并存就会冲突。
+
+    统一到 visibility：启动隐藏写 `visibility: Window.Hidden`，
+    由 main.py 的 root_window.show() 显示。
+    """
+    source = (QML_DIR / "main.qml").read_text(encoding="utf-8")
+    start = source.index("ApplicationWindow {")
+
+    top_level = []
+    for line in source[start:].splitlines()[1:]:
+        if line.strip() == "}":
+            break
+        # 顶层属性：恰好 4 空格缩进（子组件是 8 空格）
+        if line.startswith("    ") and not line.startswith("     "):
+            top_level.append(line.strip())
+
+    has_visible = any(item.startswith("visible:") for item in top_level)
+    has_visibility = any(item.startswith("visibility:") for item in top_level)
+    assert not (has_visible and has_visibility), (
+        "ApplicationWindow 同时赋值 visible 与 visibility，QML 会报 "
+        "Conflicting properties；应统一用 visibility"
+    )
+    assert has_visibility, "窗口显示状态应由 visibility 单一控制"
+
+
 def test_toast_is_parented_to_overlay():
     """Toast 必须挂在 Overlay 上，否则会被模态 Dialog 遮挡。
 
