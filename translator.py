@@ -1190,7 +1190,13 @@ class JaZhTranslator:
         self._provider_rate_lock = threading.RLock()
         self._provider_rate_requests: deque[float] = deque()
         self._provider_rate_tokens: deque[Tuple[float, int]] = deque()
-        # 平滑发送：记录上次放行时刻，把并发请求铺成等间隔
+        # 平滑发送：记录上次放行时刻，把并发请求铺成等间隔。
+        # 默认**关闭**：实测（2026-12《ハワイ幽霊城の謎》）它会主动降速——
+        # 10 万字任务里预限流触发 294 次、累计等待约 61 分钟，
+        # 而同期实际请求只有 27~37 次/分钟（远低于 rpm=96），
+        # 单请求中位延迟 49 秒，并发本身已足够稀疏，不需要再摊平。
+        # 需要时可置 True 恢复（例如服务端对突发敏感时）。
+        self._enable_rate_smoothing = False
         self._provider_last_send_ts = 0.0
         # 限流等待状态（供界面显示「正在等待配额」而不是看起来卡死）
         self._rate_wait_until = 0.0
@@ -1409,7 +1415,7 @@ class JaZhTranslator:
         #   总耗时 532 秒，其中 284 秒（53.5%）在限流等待，
         #   而请求速率利用率其实只有 92% —— 配额没用满，只是用得太集中。
         # 匀速发送后，每个请求都落在窗口的均匀位置，几乎不会再触发等待。
-        if rpm > 0:
+        if rpm > 0 and self._enable_rate_smoothing:
             interval = self.RATE_WINDOW_SECONDS / float(rpm)
             with self._provider_rate_lock:
                 last = float(getattr(self, "_provider_last_send_ts", 0.0) or 0.0)
@@ -1438,10 +1444,12 @@ class JaZhTranslator:
                 request_count = len(self._provider_rate_requests)
                 token_count = sum(tokens for _, tokens in self._provider_rate_tokens)
                 wait_seconds = 0.0
+                trigger = ""
 
                 if rpm > 0 and request_count + estimated_requests > rpm and self._provider_rate_requests:
                     oldest_request = self._provider_rate_requests[0]
                     wait_seconds = max(wait_seconds, self.RATE_WINDOW_SECONDS - (now - oldest_request))
+                    trigger = f"rpm(窗口内 {request_count}/{rpm})"
 
                 if tpm > 0 and token_count + estimated_tokens > tpm and self._provider_rate_tokens:
                     running_tokens = token_count
@@ -1450,6 +1458,7 @@ class JaZhTranslator:
                         if running_tokens + estimated_tokens <= tpm:
                             wait_seconds = max(wait_seconds, self.RATE_WINDOW_SECONDS - (now - ts))
                             break
+                    trigger = f"tpm(窗口内 {token_count}/{tpm})"
 
                 if wait_seconds <= 0:
                     self._provider_rate_requests.append(now)
@@ -1457,9 +1466,10 @@ class JaZhTranslator:
                     return
 
                 logger.info(
-                    "%s 触发 provider 预限流: provider=%s, rpm=%s, tpm=%s, 预计等待 %.1fs",
+                    "%s 触发 provider 预限流: provider=%s, 原因=%s, rpm=%s, tpm=%s, 预计等待 %.1fs",
                     context or "API请求",
                     self.provider,
+                    trigger or "-",
                     rpm,
                     tpm,
                     wait_seconds,

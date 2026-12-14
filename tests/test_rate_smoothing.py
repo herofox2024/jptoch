@@ -3,6 +3,13 @@
 背景（实测《黄金色的祈祷》3455 段）：
   总耗时 532 秒，其中 284 秒（53.5%）在限流等待；
   请求速率利用率只有 92%，配额并没满，只是「并发同时到期」导致集中撞墙。
+  当时据此引入了「平滑发送」。
+
+后续实测（2026-12《ハワイ幽霊城の謎》）发现它过度降速：
+  rpm=96 时仍累计等待约 61 分钟，而实际请求只有 27~37 次/分钟、
+  单请求中位延迟 49 秒——并发本身已足够稀疏，不需要再摊平。
+  因此**默认关闭**平滑（`_enable_rate_smoothing=False`），
+  但保留能力，下面的用例显式开启来验证它仍然可用。
 """
 
 from __future__ import annotations
@@ -19,7 +26,7 @@ if str(ROOT) not in sys.path:
 from translator import JaZhTranslator
 
 
-def _make_translator(rpm=36, tpm=120000):
+def _make_translator(rpm=36, tpm=120000, smoothing=False):
     """Create a minimal translator with only the rate-limit state initialised."""
     t = JaZhTranslator.__new__(JaZhTranslator)
     t.provider = "deepseek"
@@ -30,6 +37,7 @@ def _make_translator(rpm=36, tpm=120000):
 
     t._provider_rate_requests = deque()
     t._provider_rate_tokens = deque()
+    t._enable_rate_smoothing = smoothing
     t._provider_last_send_ts = 0.0
     t._rate_wait_until = 0.0
     t._rate_wait_seconds = 0.0
@@ -50,9 +58,9 @@ def test_first_request_is_not_delayed():
 
 
 def test_consecutive_requests_are_spaced():
-    """连续请求之间要按 60/rpm 的间隔铺开，而不是一起放行。"""
+    """开启平滑后，连续请求之间要按 60/rpm 的间隔铺开。"""
     # rpm=60 → 每秒一个请求；检测间隔是否接近 1 秒
-    t = _make_translator(rpm=60)
+    t = _make_translator(rpm=60, smoothing=True)
     t._wait_provider_rate_budget(estimated_tokens=100, context="a")
     started = time.time()
     t._wait_provider_rate_budget(estimated_tokens=100, context="b")
@@ -61,13 +69,13 @@ def test_consecutive_requests_are_spaced():
 
 
 def test_spacing_prevents_window_overflow():
-    """平滑发送后，一整轮 rpm 次请求不应触发长时间等待。
+    """开启平滑后，一整轮 rpm 次请求不应触发长时间等待。
 
-    这是核心回归点：旧实现下并发线程同时到期，会在窗口末尾一起撞墙，
-    单次等待可达 40 秒以上。
+    这是引入平滑时的核心回归点：旧实现下并发线程同时到期，会在窗口末尾
+    一起撞墙，单次等待可达 40 秒以上。
     """
     rpm = 30
-    t = _make_translator(rpm=rpm)
+    t = _make_translator(rpm=rpm, smoothing=True)
     t.RATE_WINDOW_SECONDS = 2.0  # 缩短窗口，让测试快一些
 
     started = time.time()
@@ -82,6 +90,12 @@ def test_spacing_prevents_window_overflow():
     assert total < 4.0, f"30 个请求耗时过长: {total:.2f}s"
     # 不能出现单次几十秒的集中等待
     assert max(waits) < 1.0, f"出现异常长等待: {max(waits):.2f}s"
+
+
+def test_smoothing_off_by_default_in_real_translator():
+    """真实 translator 默认关闭平滑（长任务不再被主动降速）。"""
+    t = JaZhTranslator(api_key="test", provider="deepseek", model="deepseek-chat")
+    assert t._enable_rate_smoothing is False
 
 
 def test_tokens_still_counted():
