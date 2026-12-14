@@ -80,16 +80,16 @@ PROVIDER_DEFAULTS: Dict[str, ProviderDefaults] = {
         api_url="https://api.longcat.chat/openai/v1/chat/completions",
         model="LongCat-2.0",
         env_keys=("LONGCAT_API_KEY",),
-        # rpm 由 24 提到 48（2026-12 实测）：
+        # rpm 由 48 提到 96（2026-12 实测）：
         # 阶梯压测 1→96 并发全程 0 个 429，RPM 峰值 94.7（并发 64）。
-        # 24 是早期保守值，与实测能力相差约 4 倍。
-        rpm=48,
+        # 但 48 会在长任务里持续触发「预限流」：实测 10 万字/716 请求的任务中
+        # 预限流触发 294 次、累计等待约 61 分钟，实际 RPM 只跑到 ~25。
+        rpm=96,
         tpm=90000,
-        # 并发上限由 4 提到 8（2026-12 实测）：
-        # 阶梯压测 1→96 并发，全程 0 个 429；
-        # RPM 峰值 94.7（并发 64）、TPM 峰值 89,622（≈ tpm=90000，未越限）。
-        # 单请求延迟稳定在 10~13s，提高并发不会显著拉长延迟。
-        max_workers=8,
+        # 并发上限由 8 提到 16（2026-12 实测）：
+        # 吞吐 ≈ 并发 ÷ 单请求延迟。LongCat 单请求中位延迟 31s，
+        # 并发 8 的理论上限只有 ~15.5 RPM，是 25 分钟/10 万字的主要瓶颈。
+        max_workers=16,
         batch_size=4,
     ),
     "hymt2": ProviderDefaults(
@@ -141,7 +141,7 @@ HYMT2_RUNTIME_RATE_LIMITS: Dict[str, RateLimit] = {
 # LongCat 稳定性保护：endpoint 命中 marker 时收紧并发/批量。
 # 与 PROVIDER_DEFAULTS["longcat"].max_workers 保持一致；两处取 min，
 # 改动时需同步，否则其中一处会成为隐形天花板。
-LONGCAT_RATE_LIMIT = RateLimit(max_workers=8, batch_size=4)
+LONGCAT_RATE_LIMIT = RateLimit(max_workers=16, batch_size=4)
 LONGCAT_ENDPOINT_MARKER = "longcat"
 
 

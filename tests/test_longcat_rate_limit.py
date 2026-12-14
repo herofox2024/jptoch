@@ -1,13 +1,15 @@
 """LongCat 并发上限的守护测试。
 
 背景（实测依据，2026-12）：
-  阶梯压测 1→96 并发，全程 0 个 429；
-  RPM 峰值 94.7（并发 64）、TPM 峰值 89,622（≈ tpm=90000，未越限）；
-  单请求延迟稳定在 10~13s，提高并发不显著拉长延迟。
+  阶梯压测 1→96 并发，全程 0 个 429；RPM 峰值 94.7（并发 64）。
+  但长任务里 rpm=48 会持续触发「预限流」：实测 10 万字 / 716 请求的任务中
+  预限流触发 294 次、累计等待约 61 分钟，实际 RPM 只跑到 ~25。
+  同时吞吐受「并发 ÷ 单请求延迟」锁死：LongCat 单请求中位延迟 31s，
+  并发 8 的理论上限只有 ~15.5 RPM。
 
-因此把并发上限从 4 提到 8。
+因此把 rpm 由 48 提到 96、并发由 8 提到 16。
 
-关键点：**上限有两处定义，且取 min**——
+关键点：**并发上限有两处定义，且取 min**——
   * `PROVIDER_DEFAULTS["longcat"].max_workers`
   * `LONGCAT_RATE_LIMIT.max_workers`（endpoint 命中 marker 时生效）
 
@@ -28,10 +30,10 @@ for _path in (ROOT, QML_ROOT):
 from provider_registry import LONGCAT_RATE_LIMIT, PROVIDER_DEFAULTS
 
 
-def test_longcat_worker_ceiling_is_eight():
-    """两处上限都必须是 8。"""
-    assert PROVIDER_DEFAULTS["longcat"].max_workers == 8
-    assert LONGCAT_RATE_LIMIT.max_workers == 8
+def test_longcat_worker_ceiling_is_sixteen():
+    """两处上限都必须是 16。"""
+    assert PROVIDER_DEFAULTS["longcat"].max_workers == 16
+    assert LONGCAT_RATE_LIMIT.max_workers == 16
 
 
 def test_longcat_batch_ceiling_unchanged():
@@ -55,21 +57,23 @@ def test_tpm_ceiling_matches_measured_peak():
     assert PROVIDER_DEFAULTS["longcat"].tpm == 90000
 
 
-def test_rpm_ceiling_is_forty_eight():
-    """RPM 上限为 48（早期保守值 24 的 2 倍）。
+def test_rpm_ceiling_is_ninety_six():
+    """RPM 上限为 96。
 
-    实测依据：阶梯压测 1→96 并发全程 0 个 429，RPM 峰值 94.7。
-    24 与实测能力相差约 4 倍，故取 48 作为留有余量的折中值。
+    实测依据：rpm=48 时长任务持续触发预限流——10 万字 / 716 请求的任务里
+    预限流触发 294 次、累计等待约 61 分钟，实际 RPM 只跑到 ~25。
+    压测显示服务端在 96 并发下仍 0 个 429，故提到 96。
     """
-    assert PROVIDER_DEFAULTS["longcat"].rpm == 48
+    assert PROVIDER_DEFAULTS["longcat"].rpm == 96
 
 
 def test_rate_preset_matches_registry():
-    """界面推荐预设的 rpm 必须与注册表一致，否则两处会显示不同数字。"""
+    """界面推荐预设的 rpm 与并发必须与注册表一致，否则两处会显示不同数字。"""
     from backend.config_bridge import PROVIDER_RATE_PRESETS
 
     preset = PROVIDER_RATE_PRESETS["longcat"]
     assert preset["rpm"] == PROVIDER_DEFAULTS["longcat"].rpm
+    assert preset["max_workers"] == PROVIDER_DEFAULTS["longcat"].max_workers
     assert preset["tpm"] == PROVIDER_DEFAULTS["longcat"].tpm
 
 
@@ -85,7 +89,7 @@ def test_translator_applies_longcat_ceiling():
         batch_size=64,
     )
 
-    assert t.max_workers <= 8, f"并发未被压到 8 以内: {t.max_workers}"
+    assert t.max_workers <= 16, f"并发未被压到 16 以内: {t.max_workers}"
     assert t.batch_size <= 4, f"批量未被压到 4 以内: {t.batch_size}"
 
 
