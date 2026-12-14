@@ -1112,6 +1112,37 @@ def normalize_chinese_punctuation(text: str) -> str:
     return value
 
 
+def normalize_japanese_kanji_shapes(text: str) -> str:
+    """把日式汉字字形归一成简体，但**保留授权引用里的日文原文**。
+
+    背景（真实缺陷）：残留检查只认假名，不管汉字字形。模型实测会把
+    「夢水」「亜衣」这类日本新字体直接写进译文，《亡灵夜行》里
+    「夢水」出现 84 处却一处都没被拦住——只能靠人工发现。
+
+    为什么必须跳过 ``[[ja:...]]``：
+      双语对照块的「原文：」行已被 `mark_bilingual_verse_spans` 包成
+      ``[[ja:よにあふさかの…]]``，那里面的汉字是**给读者看的日文原文**
+      （例如和歌里的「浅き夢見じ」），转成简体会破坏谜面。
+
+    实现用占位替换而不是正则替换字符类：表外字原样保留，
+    且转换只作用于中文部分。
+    """
+    from jp_kanji_map import to_simplified
+
+    value = str(text or "")
+    if not value or "[[ja:" not in value:
+        return to_simplified(value)
+
+    parts: List[str] = []
+    cursor = 0
+    for match in AUTHORIZED_JAPANESE_SPAN_RE.finditer(value):
+        parts.append(to_simplified(value[cursor:match.start()]))
+        parts.append(match.group(0))       # 原样保留授权引用
+        cursor = match.end()
+    parts.append(to_simplified(value[cursor:]))
+    return "".join(parts)
+
+
 def postprocess_translation(src: str, dst: Optional[str]) -> str:
     translated = str(dst or "").strip()
     if not translated:
@@ -1129,6 +1160,9 @@ def postprocess_translation(src: str, dst: Optional[str]) -> str:
     # 必须放在标点归一化之前：归一化会把日式引号换成中文引号，
     # 而标记里的原文要原样保留给读者看。
     translated = mark_bilingual_verse_spans(translated)
+    # 日式汉字字形归一（夢→梦、亜→亚）。必须在 mark 之后：
+    # 双语块的原文已包成 [[ja:...]]，会被跳过而保留给读者看。
+    translated = normalize_japanese_kanji_shapes(translated)
     # 标点归一化放在最后：任何前置修复都可能重新引入日式引号。
     return normalize_chinese_punctuation(translated)
 
