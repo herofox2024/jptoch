@@ -31,31 +31,31 @@ def _translator():
     return t
 
 
-def test_smoothing_is_disabled_by_default():
-    """默认必须关闭，否则长任务会被无谓拖慢。"""
-    assert _translator()._enable_rate_smoothing is False
+def test_rate_limit_disabled_by_default():
+    """主动预限流（rpm/tpm）默认必须关闭。
 
-
-def test_no_wait_when_smoothing_disabled():
-    """关闭平滑后，密集请求不应被强行摊平等待。
-
-    复刻实测场景：每个请求估算 1611 token，间隔 1.6s（≈37 请求/分钟）。
-    平滑开启时第一个请求后就要按 60/96=0.625s 排队，
-    这里断言总耗时接近「无等待」的裸跑时间。
+    实测（2026-12）：10 万字任务里预限流累计等待约 61 分钟，
+    而真实请求 27~37 次/分钟、真实 token 约 26k/分钟，都远未触及上限。
     """
     t = _translator()
+    assert t._enable_provider_rate_limit is False
+    assert t._enable_rate_smoothing is False
+
+
+def test_no_wait_at_all_by_default():
+    """默认配置下，任何请求都不得因预限流等待。"""
+    t = _translator()
     start = time.time()
-    for _ in range(12):
+    for _ in range(20):
         t._wait_provider_rate_budget(estimated_tokens=1611, estimated_requests=1, context="test")
     elapsed = time.time() - start
-
-    # 裸跑 12 个请求几乎不耗时；若平滑生效会额外等 (12-1)*0.625 ≈ 6.9s
-    assert elapsed < 2.0, f"仍被平滑延迟: {elapsed:.2f}s"
+    assert elapsed < 0.5, f"默认仍被限流拖慢: {elapsed:.2f}s"
 
 
-def test_sliding_window_still_protects():
-    """平滑关闭后，滑动窗口硬保护必须仍然生效（防真配额撞墙）。"""
+def test_sliding_window_protects_when_enabled():
+    """显式开启限流后，滑动窗口硬保护仍然生效（防真配额撞墙）。"""
     t = _translator()
+    t._enable_provider_rate_limit = True
     t._provider_rpm_limit = 2          # 故意设很小
     t._provider_tpm_limit = 0
     t.RATE_WINDOW_SECONDS = 2           # 缩短窗口，避免测试等满 60 秒
@@ -66,12 +66,13 @@ def test_sliding_window_still_protects():
     t._wait_provider_rate_budget(estimated_tokens=10, estimated_requests=1, context="test")
     elapsed = time.time() - start
 
-    assert elapsed > 0.5, "滑动窗口保护失效，可能直接撞 429"
+    assert elapsed > 0.5, "开启限流后保护失效，可能直接撞 429"
 
 
 def test_smoothing_can_be_reenabled():
     """保留开启能力：服务端对突发敏感时可恢复。"""
     t = _translator()
+    t._enable_provider_rate_limit = True
     t._enable_rate_smoothing = True
     start = time.time()
     for _ in range(6):

@@ -1197,6 +1197,9 @@ class JaZhTranslator:
         # 单请求中位延迟 49 秒，并发本身已足够稀疏，不需要再摊平。
         # 需要时可置 True 恢复（例如服务端对突发敏感时）。
         self._enable_rate_smoothing = False
+        # 主动预限流总开关（rpm/tpm 的事前等待），默认关闭。
+        # 详见 _wait_provider_rate_budget 的说明；429 退避重试不受影响。
+        self._enable_provider_rate_limit = False
         self._provider_last_send_ts = 0.0
         # 限流等待状态（供界面显示「正在等待配额」而不是看起来卡死）
         self._rate_wait_until = 0.0
@@ -1376,7 +1379,14 @@ class JaZhTranslator:
                 content = str(message).strip()
                 if content:
                     parts.append(content)
-        if source_text is not None:
+        # 只在 messages 完全为空时才回退到 source_text。
+        #
+        # 为什么不能再无脑加：messages 本身就含全部输入（系统提示 + 术语表 + 待译
+        # 文本），调用处传的 source_text 往往是同一份内容，重复计入会让估算翻倍。
+        # 实测（2026-12《ハワイ幽霊城の謎》）：窗口内估算 87269 token，
+        # 而同 60 秒真实用量只有 25984 —— **高估 3.36 倍**，
+        # 于是 tpm 预限流频繁误触发，单次等待可达 52 秒。
+        if not parts and source_text is not None:
             if isinstance(source_text, str):
                 text = source_text.strip()
             else:
@@ -1399,6 +1409,21 @@ class JaZhTranslator:
         estimated_requests: int = 1,
         context: str = "",
     ) -> None:
+        # 主动预限流总开关，默认关闭。
+        #
+        # 为什么关：实测（2026-12《ハワイ幽霊城の謎》10 万字）里它累计造成
+        # 61 分钟等待，而同期真实请求只有 27~37 次/分钟、真实 token 约 26k/分钟，
+        # 两项都远未触及 rpm=96 / tpm=90000。等待来自两处误判：
+        #   1) 平滑发送（已默认关闭）
+        #   2) token 估算把 source_text 重复计入（已修，估算 87269→755）
+        # 即使修掉高估，只要并发本身足够稀疏（单请求中位延迟 49 秒），
+        # 主动节流就只会拖慢长任务。
+        #
+        # 关闭后仍有的保护：API 真返回 429 时的指数退避重试
+        # （见 _backoff_retry_after_status_error），那是事后反应，不是事前猜测。
+        if not getattr(self, "_enable_provider_rate_limit", False):
+            return
+
         rpm = max(0, int(getattr(self, "_provider_rpm_limit", 0) or 0))
         tpm = max(0, int(getattr(self, "_provider_tpm_limit", 0) or 0))
         if rpm <= 0 and tpm <= 0:

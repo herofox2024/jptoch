@@ -26,7 +26,7 @@ if str(ROOT) not in sys.path:
 from translator import JaZhTranslator
 
 
-def _make_translator(rpm=36, tpm=120000, smoothing=False):
+def _make_translator(rpm=36, tpm=120000, smoothing=False, rate_limit=False):
     """Create a minimal translator with only the rate-limit state initialised."""
     t = JaZhTranslator.__new__(JaZhTranslator)
     t.provider = "deepseek"
@@ -38,6 +38,7 @@ def _make_translator(rpm=36, tpm=120000, smoothing=False):
     t._provider_rate_requests = deque()
     t._provider_rate_tokens = deque()
     t._enable_rate_smoothing = smoothing
+    t._enable_provider_rate_limit = rate_limit
     t._provider_last_send_ts = 0.0
     t._rate_wait_until = 0.0
     t._rate_wait_seconds = 0.0
@@ -60,7 +61,7 @@ def test_first_request_is_not_delayed():
 def test_consecutive_requests_are_spaced():
     """开启平滑后，连续请求之间要按 60/rpm 的间隔铺开。"""
     # rpm=60 → 每秒一个请求；检测间隔是否接近 1 秒
-    t = _make_translator(rpm=60, smoothing=True)
+    t = _make_translator(rpm=60, smoothing=True, rate_limit=True)
     t._wait_provider_rate_budget(estimated_tokens=100, context="a")
     started = time.time()
     t._wait_provider_rate_budget(estimated_tokens=100, context="b")
@@ -75,7 +76,7 @@ def test_spacing_prevents_window_overflow():
     一起撞墙，单次等待可达 40 秒以上。
     """
     rpm = 30
-    t = _make_translator(rpm=rpm, smoothing=True)
+    t = _make_translator(rpm=rpm, smoothing=True, rate_limit=True)
     t.RATE_WINDOW_SECONDS = 2.0  # 缩短窗口，让测试快一些
 
     started = time.time()
@@ -99,8 +100,8 @@ def test_smoothing_off_by_default_in_real_translator():
 
 
 def test_tokens_still_counted():
-    """平滑发送不能绕过 token 统计。"""
-    t = _make_translator(rpm=600, tpm=120000)
+    """开启限流后，token 统计仍然生效。"""
+    t = _make_translator(rpm=600, tpm=120000, rate_limit=True)
     t._wait_provider_rate_budget(estimated_tokens=500, context="x")
     assert sum(tokens for _, tokens in t._provider_rate_tokens) == 500
 
