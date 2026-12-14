@@ -1615,6 +1615,26 @@ class JaZhTranslator:
             return qml_request_log.compact_text(text, limit)
         return response_snippet(text, limit)
 
+    def _slow_request_threshold_ms(self, batch_size: Optional[int] = None) -> int:
+        """慢请求告警阈值（毫秒），随批量大小给余量。
+
+        为什么不用固定值：
+          LongCat-2.5 这类模型生成大量 token 时本身就慢。实测同一批
+          （《あやかし修学旅行》3591 段）：bs=6 平均 33.1s、最长 69.5s，
+          用 15s 固定阈值会报出 **404 条**告警——全部是成功请求，
+          把真正的错误（HTTP 400）淹没。
+
+        取值 max(30s, min(batch,64) × 15s)：
+          bs=1 → 30s    bs=3 → 45s    bs=6 → 90s
+        （覆盖实测最大值：bs=6 为 69.5s、bs=3 为 38.4s）
+        """
+        try:
+            count = int(batch_size or 1)
+        except (TypeError, ValueError):
+            count = 1
+        count = max(1, min(count, 64))
+        return max(30_000, count * 15_000)
+
     def _log_api_request_event(
         self,
         context: str,
@@ -1663,7 +1683,7 @@ class JaZhTranslator:
                 )
             except Exception as exc:
                 logger.debug("写入请求日志失败: %s", exc)
-        if is_ok and elapsed_ms < 15000:
+        if is_ok and elapsed_ms < self._slow_request_threshold_ms(batch_size):
             return
         log_label = "慢请求" if is_ok else "API请求"
         logger.warning(
