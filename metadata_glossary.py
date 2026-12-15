@@ -161,10 +161,19 @@ def merge_glossary_with_extra(
     base: Dict[str, Any],
     extra: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """把额外术语表合并进基础表（同分类追加，不覆盖已有条目）。
+    """把额外术语表合并进基础表：**同 original 时 extra 覆盖 base**。
 
-    合并而不是替换：正文需要的术语仍要生效，
-    额外表只是补充几条固定译名。
+    为什么必须覆盖（真实故障，2026-12-15《吹笛人与成功补习班的秘密》）：
+      书级 profile 里有 `レーチ -> 小丽`（policy 空），
+      固定表里有 `レーチ -> 蕾琪`（policy=force）。
+      旧实现「只追加不去重同原文」，于是提示词里同时出现两条矛盾术语，
+      模型无所适从，最终混用「丽奇 133 / 蕾琪 29 / 雷奇 19 / レーチ 8」
+      四种写法， fixed 表完全失效。
+
+      固定译名表的意义就是「必须用这个译法」，所以它必须赢。
+
+    去重键从 `(original, translation)` 改为 **只按 original**：
+      同一原文只保留一条，extra 优先。
     """
     merged: Dict[str, Any] = {}
     for category, entries in (base or {}).items():
@@ -176,15 +185,25 @@ def merge_glossary_with_extra(
         if not isinstance(bucket, list):
             bucket = []
             merged[category] = bucket
+        extra_originals = {
+            str(e.get("original", ""))
+            for e in entries
+            if isinstance(e, dict)
+        }
+        # 先移除 base 里同原文的条目，让 extra 的译法成为唯一
+        bucket[:] = [
+            e for e in bucket
+            if not (isinstance(e, dict) and str(e.get("original", "")) in extra_originals)
+        ]
         existing = {
-            (str(e.get("original", "")), str(e.get("translation", "")))
+            str(e.get("original", ""))
             for e in bucket
             if isinstance(e, dict)
         }
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            key = (str(entry.get("original", "")), str(entry.get("translation", "")))
+            key = str(entry.get("original", ""))
             if key in existing:
                 continue
             bucket.append(entry)

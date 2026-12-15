@@ -134,6 +134,35 @@ def test_merge_deduplicates_same_pair():
     assert len(merged["Person"]) == 1
 
 
+def test_merge_extra_overrides_same_original():
+    """同原文时 extra（固定表）必须覆盖 base 的译法。
+
+    真实故障（2026-12-15《吹笛人与成功补习班的秘密》）：
+      书级 profile 有 `レーチ -> 小丽`（policy 空），
+      固定表有 `レーチ -> 蕾琪`（policy=force）。
+      旧实现「只追加」，两条矛盾术语同时进提示词，模型无所适从，
+      最终混用「丽奇 133 / 蕾琪 29 / 雷奇 19 / レーチ 8」四种写法。
+
+    固定译名表的意义就是「必须用这个译法」，所以它必须赢。
+    """
+    base = {"Person": [{"original": "レーチ", "translation": "小丽", "policy": None}]}
+    extra = {"Person": [{"original": "レーチ", "translation": "蕾琪", "policy": "force"}]}
+    merged = mg.merge_glossary_with_extra(base, extra)
+    assert len(merged["Person"]) == 1, "同原文应只保留一条"
+    assert merged["Person"][0]["translation"] == "蕾琪", "固定表应覆盖书级 profile"
+
+
+def test_merge_override_keeps_base_only_originals():
+    """覆盖只针对同原文条目，base 独有条目仍保留。"""
+    base = {"Person": [{"original": "甲", "translation": "甲译"},
+                       {"original": "乙", "translation": "乙译"}]}
+    extra = {"Person": [{"original": "甲", "translation": "甲新译"}]}
+    merged = mg.merge_glossary_with_extra(base, extra)
+    originals = {e["original"] for e in merged["Person"]}
+    assert originals == {"甲", "乙"}
+    assert next(e for e in merged["Person"] if e["original"] == "甲")["translation"] == "甲新译"
+
+
 def test_merge_does_not_mutate_inputs():
     base = {"Person": [{"original": "A", "translation": "甲"}]}
     extra = {"Person": [{"original": "B", "translation": "乙"}]}
