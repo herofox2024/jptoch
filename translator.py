@@ -825,6 +825,19 @@ class JaZhTranslator:
     FAST_BATCH_LONG_THRESHOLD = 700
     RATE_WINDOW_SECONDS = 60.0
 
+    # 术语表前的说明。为什么必须有：
+    # 固定译名表为了覆盖同一作者的各种写法（はやみねかおる / 早見音薰 /
+    # 早峰薰 / 早峰　薰 …），会把这些**原文形式**逐条列出来。
+    # 实测（2026-12-15《毕业》）：模型看到满屏「早峰薰」字样，
+    # 直接把左边原文抄进了作者简介和版权页——术语表反而教错了。
+    # 所以必须明确「左边是原文、右边才是唯一允许的输出」。
+    GLOSSARY_HEADER = (
+        "【术语表】\n"
+        "以下每行格式为「日文原文 -> 中文译名」。\n"
+        "左边是原文可能的写法，右边是唯一允许的中文译法。\n"
+        "遇到左边任意一种写法，都必须输出右边的中文，**不得原样输出左边**。\n"
+    )
+
     # ---- 输出预算 ----
     # 这些供应商在未显式给 max_tokens 时，会用较小的默认输出上限，
     # 导致长段落被截断成半句，进而触发「译文不完整 → 重译」的隐藏回路。
@@ -2474,7 +2487,7 @@ class JaZhTranslator:
         user_prompt = (
             "【发现的问题】\n"
             + "\n".join(f"- {issue}" for issue in issues)
-            + f"\n\n【术语表】\n{glossary_text}\n\n"
+            + f"\n\n{self.GLOSSARY_HEADER}\n{glossary_text}\n\n"
             + (f"{context_guidance}\n\n" if context_guidance else "")
             + f"【日文原文】\n{src}\n\n"
             + f"【中文初译】\n{draft}\n"
@@ -4780,7 +4793,7 @@ JSON 顶层字段：
             #   而放在正文前面时，它更容易识别为任务说明。
             residue_guidance_text = f"{residue_guidance}\n\n" if residue_guidance else ""
             user_prompt = (
-                f"【术语表】\n{self._build_glossary_text(selected_entries)}\n\n"
+                f"{self.GLOSSARY_HEADER}\n{self._build_glossary_text(selected_entries)}\n\n"
                 f"{residue_guidance_text}"
                 f"{self._translation_task_instruction()}\n{text}"
                 f"{context_guidance}"
@@ -5042,7 +5055,7 @@ JSON 顶层字段：
             context_guidance = "\n\n" + self._build_context_guidance(prev_text, next_text)
 
         user_prompt = (
-            f"【术语表】\n{self._build_glossary_text(selected_entries)}\n\n"
+            f"{self.GLOSSARY_HEADER}\n{self._build_glossary_text(selected_entries)}\n\n"
             f"请翻译以下 JSON 数组中的 text 字段并返回 JSON：\n{json.dumps(numbered, ensure_ascii=False)}"
             f"{context_guidance}"
         )

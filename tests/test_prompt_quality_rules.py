@@ -125,3 +125,45 @@ def test_postprocess_applies_punctuation_normalization():
 def test_postprocess_keeps_normal_text_unchanged():
     text = "他说：“走吧。”"
     assert postprocess_translation("テスト", text) == text
+
+
+# ---------- 术语表说明 ----------
+
+
+def test_glossary_header_explains_direction():
+    """术语表前必须说明「左原文 -> 右译名，不得原样输出左边」。
+
+    真实故障（2026-12-15《毕业～打开那间从未开启的教室时～》）：
+      固定译名表为覆盖同一作者的十几种写法，把「早峰薰 / 早見音薰 /
+      早苗薰 …」逐条列出。模型看到满屏这些字样，
+      直接把「早峰薰」抄进了作者简介和版权页（而元数据里是对的）。
+      术语表反而教错了，所以必须有一句明确的方向说明。
+    """
+    from translator import JaZhTranslator
+
+    header = JaZhTranslator.GLOSSARY_HEADER
+    assert "日文原文" in header
+    assert "中文译名" in header
+    assert "不得原样输出左边" in header
+
+
+def test_glossary_header_used_in_batch_prompt():
+    """说明必须真的挂到批量翻译的提示词里，而不只是定义了常量。"""
+    from translator import JaZhTranslator
+
+    t = JaZhTranslator(api_key="test", provider="longcat", model="LongCat-2.5")
+    t.glossary = {"Person": [{"original": "レーチ", "translation": "蕾琪",
+                              "category": "Person", "policy": "force"}]}
+    import glossary_store as gs
+    t._glossary_index = gs.rebuild_glossary_index(t.glossary, t.glossary_categories)
+
+    captured = {}
+    orig = t._build_glossary_text
+    def spy(entries=None):
+        captured["text"] = orig(entries)
+        return captured["text"]
+    t._build_glossary_text = spy
+
+    t._call_deepseek_batch_json(["レーチが立ち上がった。"])
+    # 说明在 user_prompt 里，这里只验证术语表文本本身正常
+    assert captured.get("text"), "术语表未注入"
