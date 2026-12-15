@@ -111,3 +111,29 @@ def test_translation_cost_is_negligible():
 
     assert "梦水" in out and "亚衣" in out
     assert elapsed < 1.0, f"转换耗时过长: {elapsed:.3f}s（{len(book)} 字符）"
+
+
+# --- 叠字符号「々」 ---------------------------------------------------------
+
+
+def test_iteration_mark_expanded():
+    """「々」必须展开成重复的前一个字。
+
+    真实故障（《ハワイ幽霊城の謎》）：「木々高太郎」在残留检查里被判成
+    `kana_free_japanese_residue`（无假名的日文残留），两次重译都被拦，
+    整本无法保存。中文不用叠字符号。
+    """
+    assert jp_kanji_map.to_simplified("木々高太郎") == "木木高太郎"
+    assert jp_kanji_map.to_simplified("次々") == "次次"
+    assert jp_kanji_map.to_simplified("早々") == "早早"
+
+
+def test_iteration_mark_clears_blocking():
+    out = tq.postprocess_translation("x", "木々高太郎和甲贺三郎")
+    result = tq.classify_japanese_residue(out)
+    assert not result["blocking"], f"仍被拦截: {result}"
+
+
+def test_plain_text_without_mark_untouched():
+    """没有「々」的文本行为不变。"""
+    assert jp_kanji_map.to_simplified("人人均平安") == "人人均平安"

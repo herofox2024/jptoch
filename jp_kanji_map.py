@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Dict, List
 
 # 日本新字体 → 简体中文
@@ -122,12 +123,31 @@ JP_TO_SIMP = {k: v for k, v in JP_TO_SIMP.items() if k != v}
 
 _TRANS_TABLE = str.maketrans(JP_TO_SIMP)
 
+# 日文叠字符号「々」：表示重复前一个汉字（木々 → 木木、次々 → 次次）。
+# 中文不用这个符号，残留检查会把它判成「无假名的日文残留」
+# （reason=kana_free_japanese_residue），导致整本无法保存。
+# 真实故障（《ハワイ幽霊城の謎》）：「木々高太郎」译了两遍都被拦。
+_ITERATION_MARK_RE = re.compile(r"(.)(\u3005+)")
+
+
+def _expand_iteration_marks(text: str) -> str:
+    """把「々」展开成重复的前一个字。
+
+    必须在 translate 之前做：translate 是逐字映射，做不了「看前一个字符」
+    这种上下文替换。
+    """
+    if "\u3005" not in text:
+        return text
+    return _ITERATION_MARK_RE.sub(
+        lambda m: m.group(1) * (len(m.group(2)) + 1), text
+    )
+
 
 def to_simplified(text: str) -> str:
     """把文本里的日式字形归一成简体中文。表外字原样保留。"""
     if not text:
         return text or ""
-    return text.translate(_TRANS_TABLE)
+    return _expand_iteration_marks(text).translate(_TRANS_TABLE)
 
 
 # 日本国字 / 和制汉字：中文没有对应简体，需要人工判断，不自动替换。
